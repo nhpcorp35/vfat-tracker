@@ -127,7 +127,8 @@ def get_token_prices_usd(addresses: list, gecko_network: str = "base") -> dict:
 
 
 # ── Pool trading volume (GeckoTerminal OHLCV, by pool address) ─────────────
-_GECKOTERMINAL_OHLCV_URL = "https://api.geckoterminal.com/api/v2/networks/{}/pools/{}/ohlcv/day"
+_GECKOTERMINAL_OHLCV_URL = "https://api.geckoterminal.com/api/v2/networks/{}/pools/{}/ohlcv/{}"
+_GECKOTERMINAL_POOL_URL = "https://api.geckoterminal.com/api/v2/networks/{}/pools/{}"
 _POOL_VOLUME_CACHE = {}
 _POOL_VOLUME_CACHE_TTL = 1800
 _POOL_VOLUME_FAILURE_COOLDOWN = 600
@@ -154,7 +155,7 @@ def get_pool_volume_usd(pool_address: str, days: int, gecko_network: str = "base
                 raise RuntimeError(f"Pool volume fetch on cooldown after a recent failure ({pool_address})")
             return cached["candles"]
     try:
-        url = _GECKOTERMINAL_OHLCV_URL.format(gecko_network, pool_address)
+        url = _GECKOTERMINAL_OHLCV_URL.format(gecko_network, pool_address, "day")
         resp = requests.get(url, params={"aggregate": 1, "limit": days, "currency": "usd"}, timeout=5)
         resp.raise_for_status()
         data = resp.json()
@@ -165,6 +166,54 @@ def get_pool_volume_usd(pool_address: str, days: int, gecko_network: str = "base
         )
         _POOL_VOLUME_CACHE[cache_key] = {"candles": candles, "fetched_at": time.time()}
         return candles
+    except Exception:
+        _POOL_VOLUME_CACHE[cache_key] = {"failed": True, "fetched_at": time.time()}
+        raise
+
+
+def get_pool_volume_24h_usd(pool_address: str, gecko_network: str = "base") -> float:
+    """Rolling 24h pool volume in USD — NOT the current incomplete UTC
+    day candle. Est. APR used to call get_pool_volume_usd(..., days=1)
+    and take candles[-1], which is today's partial day (often far below
+    a full day's volume by morning ET). That alone made Est. APR read
+    ~2–5× too low vs vfat.io and vs our own since-tracked APR.
+
+    Prefer GeckoTerminal's pool attribute volume_usd.h24; fall back to
+    summing the last 24 hourly OHLCV candles if the attribute is missing."""
+    cache_key = f"{gecko_network}:{pool_address.lower()}:24h"
+    cached = _POOL_VOLUME_CACHE.get(cache_key)
+    if cached:
+        ttl = _POOL_VOLUME_FAILURE_COOLDOWN if cached.get("failed") else _POOL_VOLUME_CACHE_TTL
+        if time.time() - cached["fetched_at"] < ttl:
+            if cached.get("failed"):
+                raise RuntimeError(f"Pool 24h volume fetch on cooldown after a recent failure ({pool_address})")
+            return cached["volume_24h_usd"]
+    try:
+        volume_24h = None
+        pool_url = _GECKOTERMINAL_POOL_URL.format(gecko_network, pool_address)
+        resp = requests.get(pool_url, timeout=5)
+        resp.raise_for_status()
+        attrs = resp.json().get("data", {}).get("attributes", {}) or {}
+        vol_attr = attrs.get("volume_usd")
+        if isinstance(vol_attr, dict) and vol_attr.get("h24") is not None:
+            volume_24h = float(vol_attr["h24"])
+        elif vol_attr is not None and not isinstance(vol_attr, dict):
+            # Older/odd payloads sometimes expose a bare number.
+            volume_24h = float(vol_attr)
+
+        if volume_24h is None:
+            ohlcv_url = _GECKOTERMINAL_OHLCV_URL.format(gecko_network, pool_address, "hour")
+            resp = requests.get(
+                ohlcv_url, params={"aggregate": 1, "limit": 24, "currency": "usd"}, timeout=5
+            )
+            resp.raise_for_status()
+            ohlcv_list = resp.json().get("data", {}).get("attributes", {}).get("ohlcv_list", [])
+            if not ohlcv_list:
+                raise RuntimeError(f"No 24h volume data for pool {pool_address}")
+            volume_24h = sum(float(row[5]) for row in ohlcv_list)
+
+        _POOL_VOLUME_CACHE[cache_key] = {"volume_24h_usd": volume_24h, "fetched_at": time.time()}
+        return volume_24h
     except Exception:
         _POOL_VOLUME_CACHE[cache_key] = {"failed": True, "fetched_at": time.time()}
         raise
@@ -593,47 +642,51 @@ def compute_portfolio_summary(positions: list) -> dict:
 
 
 def attach_estimated_apr(positions: list) -> list:
-    """Estimates APR from CURRENT pool activity — most recent day's
-    volume × fee rate × your share of the pool's active liquidity —
-    rather than your own fee accrual since a baseline. Available
-    immediately (no 12-hour wait for 'APR (since tracked)' to become
-    meaningful), same approach vfat's own UI uses to preview APR
-    before you've even deposited. Not a promise of future returns:
-    pool volume varies day to day, sometimes a lot.
+    """Estimates APR from recent pool fees for THIS position:
+    rolling 24h volume × fee rate × (position liquidity / in-range
+    pool liquidity) / position value × 365. Same shape as
+    $/day × 365 / value — the share step is what turns pool-wide
+    volume into what this concentrated position earns while in range.
+
+    Available immediately (no wait for 'APR (since tracked)'). Not a
+    promise of future returns: volume and active liquidity move.
 
     Dedupes by pool_address within one call — positions sharing a pool
-    (e.g. two Aerodrome positions in the same WETH/USDC pool) only
-    trigger one volume fetch, not one each. GeckoTerminal's own
-    30-minute cache on get_pool_volume_usd() covers reuse across
-    separate requests on top of that."""
+    only trigger one 24h volume fetch. get_pool_volume_24h_usd()'s
+    30-minute cache covers reuse across separate requests."""
     volume_cache_this_call = {}
     for p in positions:
         if not p["in_range"]:
             p["estimated_apr_pct"] = 0.0
+            p["estimated_fees_per_day_usd"] = 0.0
             continue
         if not p.get("pool_active_liquidity") or not p.get("position_value_usd"):
             p["estimated_apr_pct"] = None
+            p["estimated_fees_per_day_usd"] = None
             continue
 
         cache_key = (p["chain"], p["pool_address"].lower())
         if cache_key not in volume_cache_this_call:
             gecko_network = va.CHAINS[p["chain"]]["gecko_network"]
             try:
-                candles = get_pool_volume_usd(p["pool_address"], 1, gecko_network)
-                volume_cache_this_call[cache_key] = candles[-1]["volume_usd"] if candles else None
+                volume_cache_this_call[cache_key] = get_pool_volume_24h_usd(
+                    p["pool_address"], gecko_network
+                )
             except Exception as e:
                 app.logger.warning("Pool volume fetch failed for estimated APR (%s): %s", p["pool_address"], e)
                 volume_cache_this_call[cache_key] = None
 
-        daily_volume_usd = volume_cache_this_call[cache_key]
-        if daily_volume_usd is None:
+        volume_24h_usd = volume_cache_this_call[cache_key]
+        if volume_24h_usd is None:
             p["estimated_apr_pct"] = None
+            p["estimated_fees_per_day_usd"] = None
             continue
 
         fee_fraction = p["fee_tier"] / 1_000_000
-        daily_pool_fees_usd = daily_volume_usd * fee_fraction
+        daily_pool_fees_usd = volume_24h_usd * fee_fraction
         share = p["liquidity"] / p["pool_active_liquidity"]
         your_daily_fees_usd = daily_pool_fees_usd * share
+        p["estimated_fees_per_day_usd"] = your_daily_fees_usd
         p["estimated_apr_pct"] = (your_daily_fees_usd / p["position_value_usd"]) * 365 * 100
     return positions
 
@@ -893,8 +946,7 @@ def api_debug_range_compare():
             share = new_liquidity / (active_liquidity + new_liquidity) if (active_liquidity + new_liquidity) > 0 else 0
 
             try:
-                candles = get_pool_volume_usd(pool_address, 1, "base")
-                daily_volume_usd = candles[-1]["volume_usd"] if candles else None
+                daily_volume_usd = get_pool_volume_24h_usd(pool_address, "base")
             except Exception:
                 daily_volume_usd = None
 

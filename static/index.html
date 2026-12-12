@@ -266,7 +266,7 @@ function renderPositions(positions) {
             <div class="stat-value dim" style="margin-top:2px;">[${p.tick_lower}, ${p.tick_upper}]</div>
           </div>
           <div>
-            <div class="stat-label">Est. APR (pool activity)</div>
+            <div class="stat-label" title="Annualized from this position's share of the pool's last 24h trading fees (volume × fee tier × your in-range liquidity share ÷ position value × 365)">Est. APR (24h fees)</div>
             <div class="stat-value">${estAprLine}</div>
           </div>
           <div>
