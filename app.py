@@ -563,6 +563,71 @@ def _snapshot_loop():
         time.sleep(SNAPSHOT_INTERVAL)
 
 
+# USD-pegged stables only — not BTC wrappers. Used to decide which
+# side of a pool to quote the range bar in dollars.
+_USD_STABLE_SYMBOLS = {
+    "USDC", "USDBC", "USDC.E", "USDT", "DAI", "USD+", "USDS",
+    "PYUSD", "GHO", "LUSD", "CRVUSD", "USDCE", "USDB",
+}
+
+
+def _is_usd_stable(symbol) -> bool:
+    if not symbol:
+        return False
+    return symbol.upper().replace(" ", "") in _USD_STABLE_SYMBOLS
+
+
+def _range_quote_label(symbol: str) -> str:
+    """WETH is ETH for display; everything else keeps its ticker."""
+    if not symbol:
+        return "Price"
+    up = symbol.upper()
+    if up == "WETH":
+        return "ETH"
+    return symbol
+
+
+def usd_range_prices(sym0, sym1, current_price, price_lower, price_upper, price0, price1):
+    """Turn Uniswap V3 token1/token0 pool prices into USD of the
+    volatile token, for the range bar.
+
+    Pool price is always token1 per token0 (human units). The $ prefix
+    on the bar used to imply those ratios were dollars; they aren't,
+    except when token1 is already a USD stable (WETH/USDC).
+
+    Quote token0 in USD unless token0 itself is the stable — then
+    invert and quote token1 so USDC/VVV shows VVV dollars, not ~$1.
+    When neither side is a stable, convert via token1's USD price
+    (WETH/cbBTC → ETH dollars = (cbBTC per WETH) × cbBTC USD).
+
+    Returns (lo, hi, cur, quote_symbol) with lo < hi after inversion,
+    or (None, None, None, None) if conversion isn't possible."""
+    if not current_price or not price_lower or not price_upper:
+        return None, None, None, None
+    if current_price <= 0 or price_lower <= 0 or price_upper <= 0:
+        return None, None, None, None
+
+    stable0, stable1 = _is_usd_stable(sym0), _is_usd_stable(sym1)
+
+    if stable0 and not stable1:
+        if not price0:
+            return None, None, None, None
+        # Invert: pool is token1 per USD-stable, we want USD per token1.
+        lo = price0 / price_upper
+        hi = price0 / price_lower
+        cur = price0 / current_price
+        return lo, hi, cur, sym1
+
+    # token1 stable (already ~USD per token0), both volatile, or both
+    # stable: scale token1/token0 by token1's USD price.
+    if not price1:
+        return None, None, None, None
+    lo = price_lower * price1
+    hi = price_upper * price1
+    cur = current_price * price1
+    return lo, hi, cur, sym0
+
+
 def enrich_with_usd(positions: list) -> list:
     """Adds USD values and range-bar-support fields. Fields are None
     where price data wasn't available — never fabricated.
@@ -610,8 +675,27 @@ def enrich_with_usd(positions: list) -> list:
                 pending_reward_usd = p["pending_reward"] * reward_price
         p["pending_reward_usd"] = pending_reward_usd
 
-        # Range-bar support fields, same convention as the other trackers.
+        # Range bar: convert pool token1/token0 ratios into USD of the
+        # volatile token so the $ labels are actual dollars. % away and
+        # range width are then computed on those USD prices (same
+        # formulas); after inversion the cheaper bound stays on the left.
+        # Raw pool ratios are kept for anything that still wants them.
         cp, pl, pu = p.get("current_price"), p.get("price_lower"), p.get("price_upper")
+        p["pool_price"] = cp
+        p["pool_price_lower"] = pl
+        p["pool_price_upper"] = pu
+
+        lo_usd, hi_usd, cur_usd, quote_sym = usd_range_prices(
+            p["token0"].get("symbol"), p["token1"].get("symbol"),
+            cp, pl, pu, price0, price1,
+        )
+        if lo_usd is not None:
+            p["price_lower"], p["price_upper"], p["current_price"] = lo_usd, hi_usd, cur_usd
+            p["range_quote_symbol"] = _range_quote_label(quote_sym)
+            cp, pl, pu = cur_usd, lo_usd, hi_usd
+        else:
+            p["range_quote_symbol"] = None
+
         pct_from_lower = pct_from_upper = None
         if cp and pl is not None and pu is not None and cp > 0:
             pct_from_lower = (cp - pl) / cp * 100.0

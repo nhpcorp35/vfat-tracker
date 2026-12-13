@@ -150,7 +150,7 @@ function renderRangeBar(p) {
   return `
     <div class="range-bar-block">
       <div class="range-bar-header">
-        <span>Price Range</span>
+        <span>${p.range_quote_symbol ? p.range_quote_symbol + ' price' : 'Price Range'}</span>
         <span class="width-val">Width ${fmtPct(p.range_width_pct, 1)}</span>
       </div>
       <div class="range-bar-track">
