@@ -208,8 +208,36 @@ def block_at(w3, ts):
     return lo
 
 
+def cached_start_block(prior_cache, chain_key, desired_start_ts):
+    """Reuse a cached start_block only when the start timestamp still matches.
+
+    Changing VS_HOLD_START_TS (e.g. Sep 12 → Dec 1) must force a fresh
+    block_at lookup; otherwise the old Sep-12 start_block sticks forever.
+    """
+    if prior_cache.get("start_ts") != desired_start_ts:
+        return None
+    return (prior_cache.get("chains", {}).get(chain_key) or {}).get("start_block")
+
+
+def result_usd(now_usd, withdrawn_usd, deposited_usd, start_usd):
+    """(tokens_now + withdrawn - deposited) - tokens_at_start, all at today's prices."""
+    return (now_usd + withdrawn_usd - deposited_usd) - start_usd
+
+
+def result_pct(vs_hold_usd, start_usd, deposited_usd):
+    """Percent of capital at risk (start holdings + net deposits)."""
+    capital = start_usd + deposited_usd
+    if capital <= 0:
+        return None
+    return vs_hold_usd / capital * 100.0
+
+
 def compute_chain(w3, rpc_url, chain_key, sickle, wallet, start_block):
-    """Raw token dicts for one chain; valuation happens in the caller."""
+    """Raw token dicts for one chain; valuation happens in the caller.
+
+    Holdings and wallet flows are measured from `start_block` onward, so
+    any position or transfer strictly before that block is excluded.
+    """
     start, tokens_s, found_s = holdings(w3, chain_key, sickle, start_block)
     now, tokens_n, found_n = holdings(w3, chain_key, sickle, "latest")
     inflow, outflow = wallet_flows(rpc_url, chain_key, wallet, sickle, start_block)

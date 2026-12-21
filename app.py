@@ -483,7 +483,8 @@ def _append_closed_marker(key: str, ts: float):
 # ── LP vs Hold (Sickle-level; see vs_hold.py) ─────────────────────────────
 import vs_hold as vh
 
-VS_HOLD_START_TS = int(os.environ.get("VS_HOLD_START_TS", "1789171200"))  # 2026-09-12 00:00 UTC, same window as Snuggle
+# 2026-12-01 00:00 UTC — earlier Sickle history is excluded from LP vs Hold.
+VS_HOLD_START_TS = int(os.environ.get("VS_HOLD_START_TS", "1796083200"))
 _VS_HOLD_GECKO = {"base": "base", "optimism": "optimism", "mainnet": "eth"}
 
 
@@ -502,11 +503,15 @@ def _vs_hold_rpc(chain_key: str):
 
 def compute_and_cache_vs_hold():
     """Hourly. Per chain: (holdings now + withdrawn - deposited) -
-    holdings at VS_HOLD_START_TS, all at today's prices."""
+    holdings at VS_HOLD_START_TS, all at today's prices.
+
+    When VS_HOLD_START_TS changes, cached start_blocks from a prior
+    window are discarded so the new cutoff takes effect.
+    """
     from web3.middleware import geth_poa_middleware
     wallet = Web3.to_checksum_address(DEFAULT_WALLET)
     prior = _read_json_locked(_vs_hold_file_path(), {})
-    chains, total, capital = {}, 0.0, 0.0
+    chains, total = {}, 0.0
     for chain_key, cfg in va.CHAINS.items():
         url = _vs_hold_rpc(chain_key)
         if not url:
@@ -517,7 +522,9 @@ def compute_and_cache_vs_hold():
             sickle = va.resolve_sickle(w3, wallet) if cfg["sickle_resolution"] == "dynamic" else cfg["fixed_sickle_address"]
             if not sickle:
                 continue
-            start_block = (prior.get("chains", {}).get(chain_key) or {}).get("start_block") or vh.block_at(w3, VS_HOLD_START_TS)
+            start_block = vh.cached_start_block(prior, chain_key, VS_HOLD_START_TS)
+            if not start_block:
+                start_block = vh.block_at(w3, VS_HOLD_START_TS)
             r = vh.compute_chain(w3, url, chain_key, sickle, wallet, start_block)
             toks = set(r["start"]) | set(r["now"]) | set(r["in"]) | set(r["out"])
             meta = {t: va._token_meta(w3, t) for t in toks}
@@ -528,22 +535,25 @@ def compute_and_cache_vs_hold():
             missing = sorted({meta[t][0] for t in m1 + m2 + m3 + m4})
             if missing:
                 raise RuntimeError(f"missing prices for {missing}")
-            res = (vn + vo - vi) - vs
+            res = vh.result_usd(vn, vo, vi, vs)
             chains[chain_key] = {"start_block": start_block, "vs_hold_usd": res, "start_usd": vs, "now_usd": vn,
                                  "deposited_usd": vi, "withdrawn_usd": vo,
                                  "positions_start": r["positions_start"], "positions_now": r["positions_now"]}
             total += res
-            capital += vs + vi
         except Exception as e:
             app.logger.warning("vs-hold %s failed: %s", chain_key, e)
-            chains[chain_key] = {"error": str(e)[:200],
-                                 "start_block": (prior.get("chains", {}).get(chain_key) or {}).get("start_block")}
+            # Keep a sticky start_block only when the cached window still matches.
+            sticky = vh.cached_start_block(prior, chain_key, VS_HOLD_START_TS)
+            chains[chain_key] = {"error": str(e)[:200], "start_block": sticky}
     ok = [c for c in chains.values() if "vs_hold_usd" in c]
+    complete = bool(ok) and len(ok) == len(chains)
+    start_sum = sum(c.get("start_usd", 0.0) for c in ok) if complete else 0.0
+    dep_sum = sum(c.get("deposited_usd", 0.0) for c in ok) if complete else 0.0
     out = {
         "computed_at": time.time(), "start_ts": VS_HOLD_START_TS, "chains": chains,
         # Only report a total when every chain computed — a partial total would mislead
-        "total_vs_hold_usd": total if ok and len(ok) == len(chains) else None,
-        "total_vs_hold_pct": (total / capital * 100.0) if ok and len(ok) == len(chains) and capital > 0 else None,
+        "total_vs_hold_usd": total if complete else None,
+        "total_vs_hold_pct": vh.result_pct(total, start_sum, dep_sum) if complete else None,
     }
     _write_json_locked(_vs_hold_file_path(), out)
     app.logger.info("vs-hold computed: total=%s chains=%s", out["total_vs_hold_usd"],
@@ -862,7 +872,9 @@ def api_positions():
     vsh = _read_json_locked(_vs_hold_file_path(), {})
     portfolio["total_vs_hold_usd"] = vsh.get("total_vs_hold_usd")
     portfolio["total_vs_hold_pct"] = vsh.get("total_vs_hold_pct")
-    portfolio["vs_hold_start_ts"] = vsh.get("start_ts")
+    # Always expose the configured window so the UI label is correct even
+    # before the first vs_hold.json cache write.
+    portfolio["vs_hold_start_ts"] = vsh.get("start_ts") or VS_HOLD_START_TS
     portfolio["vs_hold_computed_at"] = vsh.get("computed_at")
     result = {
         "sickle_addresses": sickle_addresses,

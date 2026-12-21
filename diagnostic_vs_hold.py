@@ -7,7 +7,7 @@ import os, json, time, requests
 from web3 import Web3
 import vfat_adapter as va
 
-START_TS = int(os.environ.get("VS_START_TS", "1789171200"))  # 2026-09-12 00:00 UTC
+START_TS = int(os.environ.get("VS_START_TS", "1796083200"))  # 2026-12-01 00:00 UTC
 WALLET = Web3.to_checksum_address(os.environ.get("DEFAULT_WALLET") or "0xc33Fc161686ED2B8649162Ff9BfC3ED3a7f24801")
 ALCHEMY_BASE = os.environ["ALCHEMY_BASE"]
 

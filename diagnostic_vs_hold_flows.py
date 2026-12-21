@@ -1,11 +1,20 @@
 """Every transfer touching the Base Sickle (any counterparty) and every
-transfer INTO the wallet in the same transactions, since Sep 12."""
+transfer INTO the wallet in the same transactions, since VS_HOLD_START_TS
+(default 2026-12-01 00:00 UTC)."""
 import os, requests
 from web3 import Web3
+from web3.middleware import geth_poa_middleware
+import vs_hold as vh
+
 URL = os.environ["ALCHEMY_BASE"]
+START_TS = int(os.environ.get("VS_HOLD_START_TS", os.environ.get("VS_START_TS", "1796083200")))
 W = "0xc33Fc161686ED2B8649162Ff9BfC3ED3a7f24801"
 S = "0x7664C1834794255Fd83a6B8f091cdCaCfB4D390c"
-START = 51190927
+
+w3 = Web3(Web3.HTTPProvider(URL))
+w3.middleware_onion.inject(geth_poa_middleware, layer=0)
+START = vh.block_at(w3, START_TS)
+print(f"start_ts={START_TS} start_block={START}", flush=True)
 
 def q(**kw):
     out, page = [], None
