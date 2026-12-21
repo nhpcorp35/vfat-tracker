@@ -53,7 +53,7 @@
   .range-bar-edge .edge-price { color: var(--text); }
   .range-bar-edge .edge-away { color: var(--amber); }
   .range-bar-current { color: var(--blue); text-align: center; }
-  .pos-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 12px; }
+  .pos-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 14px; margin-bottom: 12px; }
   .stat-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 4px; }
   .stat-value { font-size: 15px; font-weight: 600; }
   .stat-value.dim { color: var(--muted); font-weight: 400; }
@@ -65,8 +65,6 @@
   .empty-state { text-align: center; padding: 60px 0; color: var(--muted); font-size: 13px; }
   .pnl-pos { color: var(--green); }
   .pnl-neg { color: var(--red); }
-  .pnl-sub { font-family: var(--mono); font-size: 12px; margin-top: 2px; }
-  .pnl-sub.dim { color: var(--muted); }
   a { color: var(--blue); }
   .pos-history-toggle { cursor: pointer; color: var(--blue); font-size: 12px; margin-top: 14px; user-select: none; }
   .pos-history-panel { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
@@ -121,8 +119,10 @@ function fmtPnl(usd, pct) {
   const cls = usd >= 0 ? 'pnl-pos' : 'pnl-neg';
   const sign = usd >= 0 ? '+' : '-';
   const usdStr = sign + '$' + Math.abs(usd).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const pctStr = (pct !== null && pct !== undefined) ? ` (${sign}${Math.abs(pct).toFixed(2)}%)` : '';
-  return { cls, text: usdStr + pctStr };
+  const pctStr = (pct !== null && pct !== undefined) ? `${sign}${Math.abs(pct).toFixed(2)}%` : null;
+  // text keeps the compact " +$3.03 (+1.52%) " form used in the portfolio bar.
+  const text = pctStr ? `${usdStr} (${pctStr})` : usdStr;
+  return { cls, usdStr, pctStr, text };
 }
 /** UTC month + day for the LP vs Hold window (e.g. "Dec 1"). */
 function fmtVsHoldSince(ts) {
@@ -242,9 +242,11 @@ function renderPositions(positions) {
     const usdValue = fmtUsd(p.position_value_usd);
     const feesUsd = fmtUsd(p.uncollected_fees_usd);
     const pnl = fmtPnl(p.pnl_usd, p.pnl_pct);
-    const pnlLine = pnl
-      ? `<div class="pnl-sub ${pnl.cls}">PnL ${pnl.text}</div>`
-      : `<div class="pnl-sub dim">PnL collecting baseline…</div>`;
+    // Dedicated P&L column: large dollar amount + percentage (or — while baseline collects).
+    const pnlBlock = pnl
+      ? `<div class="stat-value ${pnl.cls}">${pnl.usdStr}</div>`
+        + (pnl.pctStr ? `<div class="stat-value ${pnl.cls}" style="margin-top:2px;">${pnl.pctStr}</div>` : '')
+      : `<div class="stat-value dim">—</div>`;
     const aprLine = (p.apr_pct === null || p.apr_pct === undefined) ? '—' : fmtPct(p.apr_pct, 1);
     const estAprLine = (p.estimated_apr_pct === null || p.estimated_apr_pct === undefined) ? '—' : fmtPct(p.estimated_apr_pct, 1);
     const rewardsRow = p.is_staked
@@ -265,9 +267,12 @@ function renderPositions(positions) {
         <div class="pos-grid">
           <div>
             <div class="stat-label">Current Holdings</div>
-            ${pnlLine}
             <div class="stat-value">${holdingsLine}</div>
             ${usdValue ? `<div class="stat-value" style="margin-top:2px;">${usdValue}</div>` : ''}
+          </div>
+          <div>
+            <div class="stat-label">P&amp;L</div>
+            ${pnlBlock}
           </div>
           <div>
             <div class="stat-label">Range Width</div>

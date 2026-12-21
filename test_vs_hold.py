@@ -97,6 +97,65 @@ class TestStartTimestampDefault(unittest.TestCase):
         self.assertRegex(html, r"1796083200")
 
 
+class TestPositionCardPnlColumn(unittest.TestCase):
+    """Position cards must surface P&L as a full-size stat column, not tiny text under holdings."""
+
+    @classmethod
+    def setUpClass(cls):
+        import pathlib
+        cls.html = pathlib.Path(__file__).with_name("static").joinpath("index.html").read_text()
+
+    def _pos_grid_section(self):
+        """Extract the pos-grid template block from renderPositions."""
+        import re
+        m = re.search(
+            r'<div class="pos-grid">(?P<body>.*?)</div>\s*<div class="fees-row">',
+            self.html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m, "pos-grid block not found in static/index.html")
+        return m.group("body")
+
+    def test_dedicated_pnl_stat_column_present(self):
+        grid = self._pos_grid_section()
+        self.assertIn('stat-label">P&amp;L<', grid)
+        self.assertIn("${pnlBlock}", grid)
+        # Dollar + % use large .stat-value typography with pnl color class (built above the grid).
+        self.assertIn('stat-value ${pnl.cls}', self.html)
+        self.assertIn("${pnl.usdStr}", self.html)
+        self.assertIn("${pnl.pctStr}", self.html)
+        self.assertIn("const pnlBlock = pnl", self.html)
+
+    def test_no_tiny_pnl_under_current_holdings(self):
+        grid = self._pos_grid_section()
+        self.assertNotIn("pnl-sub", grid)
+        self.assertNotIn("${pnlLine}", grid)
+        self.assertNotIn("PnL collecting baseline", self.html)
+        # Holdings cell should still show amounts + USD, without a nested PnL line.
+        self.assertIn("Current Holdings", grid)
+        self.assertIn("${holdingsLine}", grid)
+        self.assertNotRegex(
+            grid,
+            r'Current Holdings</div>\s*\$\{pnl',
+            msg="P&L must not sit directly under Current Holdings",
+        )
+
+    def test_baseline_missing_shows_em_dash(self):
+        """While baseline is still collecting, the P&L column shows — (not tiny helper text)."""
+        self.assertIn('stat-value dim">—</div>', self.html)
+        self.assertNotIn("class=\"pnl-sub", self.html)
+
+    def test_fmt_pnl_exposes_usd_and_pct_separately(self):
+        """fmtPnl returns usdStr/pctStr so the card can render them as large stacked stats."""
+        import re
+        m = re.search(r"function fmtPnl\(usd, pct\) \{(?P<body>.*?)\n\}", self.html, re.DOTALL)
+        self.assertIsNotNone(m, "fmtPnl not found")
+        body = m.group("body")
+        self.assertIn("usdStr", body)
+        self.assertIn("pctStr", body)
+        self.assertIn("return { cls, usdStr, pctStr, text }", body)
+
+
 class TestCachedStartBlock(unittest.TestCase):
     def test_reuses_block_when_start_ts_matches(self):
         prior = {
