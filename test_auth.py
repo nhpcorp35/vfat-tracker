@@ -236,6 +236,63 @@ class AuthTestCase(unittest.TestCase):
         resp = self.client.get("/api/health")
         self.assertEqual(resp.status_code, 401)
 
+    def test_positions_serves_stale_when_prices_blank(self):
+        """Transient price failures must not wipe a previously priced payload."""
+        wallet = "0x" + "11" * 20
+        cache_key = f"positions:{wallet.lower()}"
+        tracker._cache.clear()
+        tracker._stale_cache.clear()
+        tracker._stale_cache[cache_key] = {
+            "sickle_addresses": {},
+            "positions": [{"position_value_usd": 100.0, "token_id": 1}],
+            "portfolio": {"total_value_usd": 100.0},
+            "fetched_at": time.time() - 1000,
+        }
+        blank_pos = {
+            "chain": "base",
+            "protocol": "uniswap",
+            "token_id": 1,
+            "token0": {"address": "0xaaa", "symbol": "A"},
+            "token1": {"address": "0xbbb", "symbol": "B"},
+            "amount0": 1.0,
+            "amount1": 1.0,
+            "uncollected_fees0": 0.0,
+            "uncollected_fees1": 0.0,
+            "pending_reward": None,
+            "reward_token_address": None,
+            "in_range": True,
+            "current_price": 1.0,
+            "price_lower": 0.5,
+            "price_upper": 2.0,
+            "fee_tier": 3000,
+            "liquidity": 1,
+            "pool_active_liquidity": 10,
+            "pool_address": "0xpool",
+        }
+
+        with patch.object(tracker, "fetch_all_positions", return_value=({}, [blank_pos])), \
+             patch.object(
+                 tracker,
+                 "enrich_with_usd",
+                 side_effect=lambda ps: [
+                     {
+                         **p,
+                         "position_value_usd": None,
+                         "uncollected_fees_usd": None,
+                         "pending_reward_usd": None,
+                     }
+                     for p in ps
+                 ],
+             ):
+            resp = self.client.get(
+                f"/api/positions?wallet={wallet}&bust=1",
+                headers={"Authorization": _basic("anyuser", "test-password-secret")},
+            )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.get_json()
+        self.assertTrue(body.get("stale"))
+        self.assertEqual(body["positions"][0]["position_value_usd"], 100.0)
+
 
 if __name__ == "__main__":
     unittest.main()

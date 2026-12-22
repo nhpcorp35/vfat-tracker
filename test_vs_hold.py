@@ -33,6 +33,12 @@ if "vfat_adapter" not in sys.modules:
     va_mod.AERODROME_KNOWN_TOKEN_IDS = []
     sys.modules["vfat_adapter"] = va_mod
 
+# test_auth (and similar) may have left a lightweight vs_hold stub in
+# sys.modules; always load the real module for these unit tests.
+_prior = sys.modules.get("vs_hold")
+if _prior is not None and not hasattr(_prior, "block_at"):
+    del sys.modules["vs_hold"]
+
 import vs_hold as vh  # noqa: E402
 
 
