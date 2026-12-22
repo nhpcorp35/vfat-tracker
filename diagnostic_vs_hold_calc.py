@@ -1,9 +1,10 @@
 """Runs vs_hold.compute_chain for every chain and prints the full breakdown."""
-import os, time, requests
+import os, time
 from web3 import Web3
 from web3.middleware import geth_poa_middleware
 import vfat_adapter as va
 import vs_hold as vh
+import coingecko as cg
 
 START_TS = int(os.environ.get("VS_START_TS", "1796083200"))  # 2026-12-01 00:00 UTC
 WALLET = Web3.to_checksum_address(os.environ.get("DEFAULT_WALLET") or "0xc33Fc161686ED2B8649162Ff9BfC3ED3a7f24801")
@@ -12,8 +13,7 @@ URLS = {"base": BASE, "optimism": BASE.replace("base-mainnet", "opt-mainnet"), "
 GECKO = {"base": "base", "optimism": "optimism", "mainnet": "eth"}
 
 def prices(net, addrs):
-    r = requests.get(f"https://api.geckoterminal.com/api/v2/simple/networks/{net}/token_price/{','.join(addrs)}", timeout=20).json()
-    return {k.lower(): float(v) for k, v in r.get("data", {}).get("attributes", {}).get("token_prices", {}).items() if v}
+    return cg.get_token_prices_usd(addrs, net)
 
 grand = 0.0
 for chain in ("base", "optimism", "mainnet"):

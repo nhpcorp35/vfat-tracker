@@ -23,13 +23,13 @@ import json
 import fcntl
 from urllib.parse import urlencode
 
-import requests
 from flask import Flask, jsonify, request, Response, redirect, make_response
 from flask_cors import CORS
 from web3 import Web3
 from dotenv import load_dotenv
 
 import vfat_adapter as va
+import coingecko as cg
 
 load_dotenv()
 
@@ -334,117 +334,17 @@ _cache = {}
 _stale_cache = {}
 CACHE_TTL = 120
 
-# ── Token price lookup (GeckoTerminal free/keyless API) ────────────────────
-_GECKOTERMINAL_TOKEN_PRICE_URL = "https://api.geckoterminal.com/api/v2/simple/networks/{}/token_price/{}"
-
-
-def get_token_prices_usd(addresses: list, gecko_network: str = "base") -> dict:
-    if not addresses:
-        return {}
-    unique = sorted(set(a.lower() for a in addresses))
-    url = _GECKOTERMINAL_TOKEN_PRICE_URL.format(gecko_network, ",".join(unique))
-    try:
-        resp = requests.get(url, timeout=8)
-        resp.raise_for_status()
-        data = resp.json()
-        token_prices = data.get("data", {}).get("attributes", {}).get("token_prices", {})
-        return {addr.lower(): float(price) for addr, price in token_prices.items()}
-    except Exception as e:
-        app.logger.warning("GeckoTerminal price fetch failed (%s): %s", gecko_network, e)
-        return {}
-
-
-# ── Pool trading volume (GeckoTerminal OHLCV, by pool address) ─────────────
-_GECKOTERMINAL_OHLCV_URL = "https://api.geckoterminal.com/api/v2/networks/{}/pools/{}/ohlcv/{}"
-_GECKOTERMINAL_POOL_URL = "https://api.geckoterminal.com/api/v2/networks/{}/pools/{}"
-_POOL_VOLUME_CACHE = {}
-_POOL_VOLUME_CACHE_TTL = 1800
-_POOL_VOLUME_FAILURE_COOLDOWN = 600
+# ── Token / pool market data (CoinGecko Pro onchain or public GeckoTerminal)
+# Routed via coingecko.py: COINGECKO_API_KEY → pro-api.coingecko.com/api/v3/onchain
+# with x-cg-pro-api-key; otherwise api.geckoterminal.com/api/v2 (keyless).
+get_token_prices_usd = cg.get_token_prices_usd
+get_pool_volume_usd = cg.get_pool_volume_usd
+get_pool_volume_24h_usd = cg.get_pool_volume_24h_usd
 _VOLUME_RANGE_DAYS = {"7d": 7, "30d": 30, "60d": 60, "90d": 90, "180d": 180}
 
 
-def get_pool_volume_usd(pool_address: str, days: int, gecko_network: str = "base") -> list:
-    """Real bug fixed here: this used to cache successes only. On a 429
-    or timeout, nothing was cached, so the very next request (often
-    seconds later) hit the exact same doomed call again — and given how
-    constantly GeckoTerminal's free tier was rate-limiting by this
-    point (confirmed directly: the same 2-3 pools failing on nearly
-    every single cycle in the logs), that meant almost every position
-    load was burning up to the full timeout on a call virtually
-    guaranteed to fail again immediately. Failures are now cached too,
-    with their own shorter cooldown, so a rate-limited pool goes quiet
-    for a while instead of being retried on every request."""
-    cache_key = f"{gecko_network}:{pool_address.lower()}:{days}"
-    cached = _POOL_VOLUME_CACHE.get(cache_key)
-    if cached:
-        ttl = _POOL_VOLUME_FAILURE_COOLDOWN if cached.get("failed") else _POOL_VOLUME_CACHE_TTL
-        if time.time() - cached["fetched_at"] < ttl:
-            if cached.get("failed"):
-                raise RuntimeError(f"Pool volume fetch on cooldown after a recent failure ({pool_address})")
-            return cached["candles"]
-    try:
-        url = _GECKOTERMINAL_OHLCV_URL.format(gecko_network, pool_address, "day")
-        resp = requests.get(url, params={"aggregate": 1, "limit": days, "currency": "usd"}, timeout=5)
-        resp.raise_for_status()
-        data = resp.json()
-        ohlcv_list = data.get("data", {}).get("attributes", {}).get("ohlcv_list", [])
-        candles = sorted(
-            ({"ts": row[0], "volume_usd": row[5]} for row in ohlcv_list),
-            key=lambda c: c["ts"],
-        )
-        _POOL_VOLUME_CACHE[cache_key] = {"candles": candles, "fetched_at": time.time()}
-        return candles
-    except Exception:
-        _POOL_VOLUME_CACHE[cache_key] = {"failed": True, "fetched_at": time.time()}
-        raise
-
-
-def get_pool_volume_24h_usd(pool_address: str, gecko_network: str = "base") -> float:
-    """Rolling 24h pool volume in USD — NOT the current incomplete UTC
-    day candle. Est. APR used to call get_pool_volume_usd(..., days=1)
-    and take candles[-1], which is today's partial day (often far below
-    a full day's volume by morning ET). That alone made Est. APR read
-    ~2–5× too low vs vfat.io and vs our own since-tracked APR.
-
-    Prefer GeckoTerminal's pool attribute volume_usd.h24; fall back to
-    summing the last 24 hourly OHLCV candles if the attribute is missing."""
-    cache_key = f"{gecko_network}:{pool_address.lower()}:24h"
-    cached = _POOL_VOLUME_CACHE.get(cache_key)
-    if cached:
-        ttl = _POOL_VOLUME_FAILURE_COOLDOWN if cached.get("failed") else _POOL_VOLUME_CACHE_TTL
-        if time.time() - cached["fetched_at"] < ttl:
-            if cached.get("failed"):
-                raise RuntimeError(f"Pool 24h volume fetch on cooldown after a recent failure ({pool_address})")
-            return cached["volume_24h_usd"]
-    try:
-        volume_24h = None
-        pool_url = _GECKOTERMINAL_POOL_URL.format(gecko_network, pool_address)
-        resp = requests.get(pool_url, timeout=5)
-        resp.raise_for_status()
-        attrs = resp.json().get("data", {}).get("attributes", {}) or {}
-        vol_attr = attrs.get("volume_usd")
-        if isinstance(vol_attr, dict) and vol_attr.get("h24") is not None:
-            volume_24h = float(vol_attr["h24"])
-        elif vol_attr is not None and not isinstance(vol_attr, dict):
-            # Older/odd payloads sometimes expose a bare number.
-            volume_24h = float(vol_attr)
-
-        if volume_24h is None:
-            ohlcv_url = _GECKOTERMINAL_OHLCV_URL.format(gecko_network, pool_address, "hour")
-            resp = requests.get(
-                ohlcv_url, params={"aggregate": 1, "limit": 24, "currency": "usd"}, timeout=5
-            )
-            resp.raise_for_status()
-            ohlcv_list = resp.json().get("data", {}).get("attributes", {}).get("ohlcv_list", [])
-            if not ohlcv_list:
-                raise RuntimeError(f"No 24h volume data for pool {pool_address}")
-            volume_24h = sum(float(row[5]) for row in ohlcv_list)
-
-        _POOL_VOLUME_CACHE[cache_key] = {"volume_24h_usd": volume_24h, "fetched_at": time.time()}
-        return volume_24h
-    except Exception:
-        _POOL_VOLUME_CACHE[cache_key] = {"failed": True, "fetched_at": time.time()}
-        raise
+def _positions_have_usd(positions: list) -> bool:
+    return any(p.get("position_value_usd") is not None for p in (positions or []))
 
 
 # ── History storage (portfolio-level and per-position) ─────────────────────
@@ -872,7 +772,7 @@ def enrich_with_usd(positions: list) -> list:
 
     Prices are looked up per-chain (grouped, not all together) — a
     token address on Optimism is a different contract than the same
-    symbol on Base, and GeckoTerminal scopes its token_price lookup by
+    symbol on Base, and the onchain token_price lookup is scoped by
     network. Querying everything under one network would silently
     return no price for the other chain's tokens rather than a wrong
     one, but "silently missing" for an entire chain isn't much better —
@@ -975,7 +875,7 @@ def attach_estimated_apr(positions: list) -> list:
 
     Dedupes by pool_address within one call — positions sharing a pool
     only trigger one 24h volume fetch. get_pool_volume_24h_usd()'s
-    30-minute cache covers reuse across separate requests."""
+    cache covers reuse across separate requests."""
     volume_cache_this_call = {}
     for p in positions:
         if not p["in_range"]:
@@ -1086,6 +986,16 @@ def api_positions():
     try:
         sickle_addresses, positions = fetch_all_positions(wallet)
         positions = enrich_with_usd(positions)
+        # If onchain prices failed and left every USD field blank, keep
+        # serving the last good payload instead of overwriting the UI with "—".
+        if not _positions_have_usd(positions):
+            stale = _stale_cache.get(cache_key)
+            if stale and _positions_have_usd(stale.get("positions", [])):
+                app.logger.warning(
+                    "Onchain prices missing for %s; serving stale priced positions",
+                    wallet,
+                )
+                return jsonify({**stale, "cached": True, "stale": True})
         positions = attach_pnl_and_apr(positions)
         positions = attach_estimated_apr(positions)
     except Exception as e:
@@ -1111,7 +1021,10 @@ def api_positions():
         "fetched_at": time.time(),
     }
     _cache[cache_key] = result
-    _stale_cache[cache_key] = result
+    # Only refresh the durable stale snapshot when we have priced data,
+    # so a later blank enrich cannot poison the fallback.
+    if _positions_have_usd(positions) or cache_key not in _stale_cache:
+        _stale_cache[cache_key] = result
     return jsonify({**result, "cached": False})
 
 
