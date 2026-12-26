@@ -136,6 +136,16 @@ function feeTierLabel(feeRaw) {
   return (feeRaw / 10000).toFixed(2) + '%';
 }
 
+function formatRangeWidthLabel(p) {
+  // Full width = 2 × Allen half-width; show both (matches portfolio-app).
+  const full = p.range_width_pct;
+  const half = p.range_width_half_pct != null
+    ? p.range_width_half_pct
+    : (full != null ? full / 2 : null);
+  if (full == null || half == null) return '';
+  return `WIDTH ${Number(full).toFixed(1)}% (±${Number(half).toFixed(1)}%)`;
+}
+
 function renderRangeBar(p) {
   const lo = p.price_lower, hi = p.price_upper, cur = p.current_price;
   if (lo === null || hi === null || cur === null || hi <= lo) return '';
@@ -159,7 +169,7 @@ function renderRangeBar(p) {
     <div class="range-bar-block">
       <div class="range-bar-header">
         <span>${p.range_quote_symbol ? p.range_quote_symbol + ' price' : 'Price Range'}</span>
-        <span class="width-val">Width ${fmtPct(p.range_width_pct, 1)}</span>
+        <span class="width-val">${formatRangeWidthLabel(p)}</span>
       </div>
       <div class="range-bar-track">
         <div class="range-bar-fill" style="left:${fillLeft}%; width:${fillWidth}%;"></div>
@@ -276,7 +286,7 @@ function renderPositions(positions) {
           </div>
           <div>
             <div class="stat-label">Range Width</div>
-            <div class="stat-value">${fmtPct(p.range_width_pct, 1)}</div>
+            <div class="stat-value">${formatRangeWidthLabel(p) || '—'}</div>
             <div class="stat-value dim" style="margin-top:2px;">[${p.tick_lower}, ${p.tick_upper}]</div>
           </div>
           <div>
