@@ -738,6 +738,11 @@ def usd_range_prices(sym0, sym1, current_price, price_lower, price_upper, price0
     When neither side is a stable, convert via token1's USD price
     (WETH/cbBTC → ETH dollars = (cbBTC per WETH) × cbBTC USD).
 
+    USD-pegged stables are treated as exactly $1 for range conversion.
+    Multiplying (or dividing) by CoinGecko's USDC — often 0.99x–1.01x —
+    under/over-stated ETH vs CMC/CG and made fixed Uniswap tick bounds
+    appear to drift in USD between refreshes.
+
     Returns (lo, hi, cur, quote_symbol) with lo < hi after inversion,
     or (None, None, None, None) if conversion isn't possible."""
     if not current_price or not price_lower or not price_upper:
@@ -748,16 +753,19 @@ def usd_range_prices(sym0, sym1, current_price, price_lower, price_upper, price0
     stable0, stable1 = _is_usd_stable(sym0), _is_usd_stable(sym1)
 
     if stable0 and not stable1:
-        if not price0:
-            return None, None, None, None
-        # Invert: pool is token1 per USD-stable, we want USD per token1.
-        lo = price0 / price_upper
-        hi = price0 / price_lower
-        cur = price0 / current_price
+        # Invert: pool is token1 per USD-stable; quote USD per token1.
+        # Peg the stable at $1 — do not use CoinGecko's USDC wobble.
+        lo = 1.0 / price_upper
+        hi = 1.0 / price_lower
+        cur = 1.0 / current_price
         return lo, hi, cur, sym1
 
-    # token1 stable (already ~USD per token0), both volatile, or both
-    # stable: scale token1/token0 by token1's USD price.
+    if stable1:
+        # Pool price is already USD-stable per token0 (WETH/USDC). Leave
+        # it alone — scaling by gecko USDC was the $1,571 vs $1,579 bug.
+        return price_lower, price_upper, current_price, sym0
+
+    # Both volatile (or both stable): scale token1/token0 by token1 USD.
     if not price1:
         return None, None, None, None
     lo = price_lower * price1
@@ -841,9 +849,13 @@ def enrich_with_usd(positions: list) -> list:
         p["pct_from_lower"] = pct_from_lower
         p["pct_from_upper"] = pct_from_upper
 
-        if pl and pu and pl > 0:
-            p["range_width_pct"] = (pu - pl) / pl * 100.0
+        if pl and pu and (pl + pu) != 0:
+            # Allen half-width; UI shows full = 2×half as "WIDTH 16.8% (±8.4%)".
+            half = (pu - pl) / (pu + pl) * 100.0
+            p["range_width_half_pct"] = half
+            p["range_width_pct"] = half * 2.0
         else:
+            p["range_width_half_pct"] = None
             p["range_width_pct"] = None
 
     return positions
