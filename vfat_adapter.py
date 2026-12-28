@@ -88,22 +88,18 @@ MAINNET_KNOWN_TOKEN_IDS = {
 #     after feeGrowthOutside1X128 (both confirmed from BaseScan's
 #     verified source for the SlipStream Quoter contract, which
 #     documents the same ICLPool interface).
-#   - Positions are NOT uniformly gauge-staked: checked both known
-#     tokenIds directly and found one held by the Sickle itself, the
-#     other by an actual gauge contract. No single expected owner to
-#     check against — existence (not-burned) is the only thing verified
-#     for this protocol, not a specific holder.
-#   - AERO emissions/rewards are NOT covered here — a separate
-#     rewardGrowthGlobalX128 accrual mechanism exists, but only for
-#     staked positions in the active tick, which doesn't apply
-#     uniformly across even this one wallet's two positions.
+#   - Positions are NOT uniformly gauge-staked: the Sickle may hold the
+#     NFT directly, OR transfer it into an ICLGauge (which records the
+#     Sickle as depositor via stakedContains). Discovery therefore
+#     cannot just check ownerOf == Sickle — see
+#     discover_aerodrome_token_ids().
+#   - AERO emissions for staked positions are read via gauge.earned().
 # Addresses confirmed from aerodrome-finance/slipstream's own deployment
 # table (GitHub), not just a BaseScan label — the "PoolFactory" and
 # "PoolImplementation" addresses looked similar enough on BaseScan to
 # almost use the wrong one.
 AERODROME_NPM = Web3.to_checksum_address("0x827922686190790b37229fd06084350E74485b72")
 AERODROME_POOL_FACTORY = Web3.to_checksum_address("0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A")
-AERODROME_KNOWN_TOKEN_IDS = [75410120, 75563925]
 
 # Reward/staking contracts for emissions tracking. Both confirmed
 # directly against real positions, not assumed:
@@ -111,9 +107,9 @@ AERODROME_KNOWN_TOKEN_IDS = [75410120, 75563925]
 #     it's held directly, NOT staked in MasterChefV3. This wiring is
 #     ready for if/when it IS staked, but reports not-staked (no
 #     pending CAKE) for the current position, correctly.
-#   - Aerodrome: token 75563925 is confirmed staked (owner = the real
-#     gauge contract), token 75410120 is not (owner = the Sickle
-#     itself) — checked directly, not assumed uniform.
+#   - Aerodrome: some positions are gauge-staked (owner = ICLGauge),
+#     others sit on the Sickle — is_staked is per-position, not assumed
+#     uniform.
 PANCAKE_MASTERCHEF_V3 = Web3.to_checksum_address("0xC6A2Db661D5a5690172d8eB0a7DEA2d3008665A3")
 CAKE_TOKEN_BASE = Web3.to_checksum_address("0x3055913c90Fcc1a6CE9a358911721eEb942013A1")
 
@@ -122,16 +118,20 @@ MASTERCHEF_V3_ABI = [
      "outputs": [{"internalType": "uint256", "name": "reward", "type": "uint256"}], "stateMutability": "view", "type": "function"},
 ]
 
-# ICLGauge — confirmed interface from BaseScan's verified source for
-# the actual gauge holding token 75563925. earned() mirrors
-# MasterChefV3's pendingCake(): a direct pending-reward view, no need
-# to reimplement the rewardGrowthInside accrual math ourselves.
+# ICLGauge — confirmed against aerodrome-finance/slipstream's ICLGauge.
+# earned() mirrors MasterChefV3's pendingCake(); stakedContains() is
+# how discovery proves a gauge-held NFT belongs to THIS Sickle (and not
+# some other depositor whose NFT happens to sit in the same gauge).
 AERODROME_GAUGE_ABI = [
     {"inputs": [{"internalType": "address", "name": "account", "type": "address"},
                 {"internalType": "uint256", "name": "tokenId", "type": "uint256"}],
      "name": "earned", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}],
      "stateMutability": "view", "type": "function"},
     {"inputs": [], "name": "rewardToken", "outputs": [{"internalType": "address", "name": "", "type": "address"}],
+     "stateMutability": "view", "type": "function"},
+    {"inputs": [{"internalType": "address", "name": "depositor", "type": "address"},
+                {"internalType": "uint256", "name": "tokenId", "type": "uint256"}],
+     "name": "stakedContains", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}],
      "stateMutability": "view", "type": "function"},
 ]
 
@@ -447,21 +447,18 @@ def check_known_token_ids(w3, sickle_address: str, npm_address: str, token_ids: 
     return current_ids
 
 
-def discover_current_token_ids(w3, sickle_address: str, npm_address: str = UNISWAP_V3_NPM) -> list:
-    """Finds tokenIds currently held by the Sickle on the given NFT
-    position manager, via Alchemy's indexed transfer API (NOT raw
-    eth_getLogs — see module docstring). Confirms current ownership per
-    candidate; a burned (fully withdrawn) position is skipped, not an
-    error."""
-    npm = w3.eth.contract(address=npm_address, abi=NPM_ABI)
-
+def _alchemy_erc721_token_ids_to(w3, to_address: str, npm_address: str) -> set:
+    """All ERC721 tokenIds ever transferred TO `to_address` on
+    `npm_address`, via Alchemy's indexed transfer API (NOT raw
+    eth_getLogs — see module docstring). Past Transfer-to does NOT
+    mean still-held — callers must re-check ownership."""
     candidate_ids = set()
     page_key = None
     while True:
         params = {
             "fromBlock": "0x0",
             "toBlock": "latest",
-            "toAddress": sickle_address,
+            "toAddress": to_address,
             "contractAddresses": [npm_address],
             "category": ["erc721"],
             "withMetadata": False,
@@ -479,6 +476,17 @@ def discover_current_token_ids(w3, sickle_address: str, npm_address: str = UNISW
         page_key = resp["result"].get("pageKey")
         if not page_key:
             break
+    return candidate_ids
+
+
+def discover_current_token_ids(w3, sickle_address: str, npm_address: str = UNISWAP_V3_NPM) -> list:
+    """Finds tokenIds currently held by the Sickle on the given NFT
+    position manager, via Alchemy's indexed transfer API (NOT raw
+    eth_getLogs — see module docstring). Confirms current ownership per
+    candidate; a burned (fully withdrawn) position is skipped, not an
+    error."""
+    npm = w3.eth.contract(address=npm_address, abi=NPM_ABI)
+    candidate_ids = _alchemy_erc721_token_ids_to(w3, sickle_address, npm_address)
 
     current_ids = []
     for tid in sorted(candidate_ids):
@@ -490,6 +498,64 @@ def discover_current_token_ids(w3, sickle_address: str, npm_address: str = UNISW
             raise
         if owner == sickle_address:
             current_ids.append(tid)
+    return current_ids
+
+
+def discover_aerodrome_token_ids(w3, sickle_address: str, npm_address: str = AERODROME_NPM,
+                                  block_identifier="latest") -> list:
+    """Dynamic discovery for Aerodrome Slipstream positions belonging
+    to a Sickle — both unstaked (NFT still held by the Sickle) AND
+    gauge-staked (NFT transferred into an ICLGauge that records this
+    Sickle as depositor).
+
+    Candidates come from Alchemy transfers TO the Sickle (same shape
+    as Uniswap/Pancake discovery). Each candidate is then filtered:
+      - burned (ownerOf reverts with nonexistent) → skip
+      - liquidity == 0 (closed / fully withdrawn) → skip
+      - owner == Sickle → include (unstaked)
+      - owner.stakedContains(Sickle, tokenId) == True → include (ours,
+        gauge-staked). stakedContains is what prevents picking up
+        another user's NFT that happens to sit in the same gauge.
+      - otherwise → transferred away; skip
+
+    `block_identifier` lets vs_hold re-check ownership at a historical
+    block while still using Alchemy's all-time transfer index for
+    candidates."""
+    npm = w3.eth.contract(address=npm_address, abi=AERODROME_NPM_ABI)
+    candidate_ids = _alchemy_erc721_token_ids_to(w3, sickle_address, npm_address)
+    call_kw = {} if block_identifier == "latest" else {"block_identifier": block_identifier}
+
+    current_ids = []
+    for tid in sorted(candidate_ids):
+        try:
+            owner = npm.functions.ownerOf(tid).call(**call_kw)
+        except Exception as e:
+            if "nonexistent token" in str(e):
+                continue  # burned — normal lifecycle, not an error
+            raise
+
+        try:
+            pos = npm.functions.positions(tid).call(**call_kw)
+        except Exception:
+            continue
+        # positions(): nonce, operator, token0, token1, tickSpacing,
+        # tickLower, tickUpper, liquidity, ...
+        if pos[7] == 0:
+            continue  # closed / fully withdrawn
+
+        if owner == sickle_address:
+            current_ids.append(tid)
+            continue
+
+        # Gauge-staked for THIS Sickle only — stakedContains is the
+        # depositor check; a bare ownerOf != Sickle would also match
+        # positions transferred to an unrelated address.
+        try:
+            gauge = w3.eth.contract(address=owner, abi=AERODROME_GAUGE_ABI)
+            if gauge.functions.stakedContains(sickle_address, tid).call(**call_kw):
+                current_ids.append(tid)
+        except Exception:
+            continue  # not a gauge, or not our stake
     return current_ids
 
 
@@ -776,7 +842,11 @@ def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None) -> d
         "pool_address": pool_address,
         "token0": {"address": token0, "symbol": sym0, "decimals": dec0},
         "token1": {"address": token1, "symbol": sym1, "decimals": dec1},
-        "fee_tier": dynamic_fee,  # dynamic, not a fixed tier — may change between reads
+        # Live pool.fee() (uint24, same 1e-6 units as Uniswap fee tiers).
+        # NOT tickSpacing from positions() — that field is int24 spacing
+        # (e.g. 50), and mistaking it for fee_tier would wreck APR math
+        # in attach_estimated_apr (fee_tier / 1_000_000).
+        "fee_tier": dynamic_fee,
         "tick_lower": tick_lower,
         "tick_upper": tick_upper,
         "current_tick": current_tick,
@@ -797,26 +867,6 @@ def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None) -> d
     }
 
 
-def check_known_token_ids_exists_only(w3, npm_address: str, token_ids: list) -> list:
-    """For protocols where ownership legitimately varies per position —
-    Aerodrome's staked-vs-unstaked split, confirmed directly: one known
-    tokenId is held by the Sickle itself, the other by an actual gauge
-    contract. No single expected owner to check against, so this only
-    verifies the position still exists (ownerOf doesn't revert) rather
-    than who holds it."""
-    current_ids = []
-    npm = w3.eth.contract(address=npm_address, abi=AERODROME_NPM_ABI)
-    for tid in token_ids:
-        try:
-            npm.functions.ownerOf(tid).call()
-        except Exception as e:
-            if "nonexistent token" in str(e):
-                continue  # burned — normal lifecycle, not an error
-            raise
-        current_ids.append(tid)
-    return current_ids
-
-
 PROTOCOLS = {
     "uniswap": {
         "npm": UNISWAP_V3_NPM, "factory": UNISWAP_V3_FACTORY, "label": "Uniswap V3",
@@ -831,8 +881,10 @@ PROTOCOLS = {
     },
     "aerodrome": {
         "npm": AERODROME_NPM, "factory": AERODROME_POOL_FACTORY, "label": "Aerodrome Slipstream",
-        "discovery": "known_exists_only",  # ownership varies (Sickle directly OR a gauge) — see comments above
-        "known_token_ids": AERODROME_KNOWN_TOKEN_IDS,
+        # Ownership varies (Sickle directly OR an ICLGauge) — see
+        # discover_aerodrome_token_ids(). Not plain "dynamic", which
+        # only keeps ownerOf == Sickle and would drop gauge-staked NFTs.
+        "discovery": "dynamic_aerodrome",
         "fetch_fn": fetch_position_aerodrome,
     },
 }
@@ -862,9 +914,9 @@ MAINNET_PROTOCOLS = {
 # factory (SickleFactory.sickles(wallet)); Optimism and mainnet don't,
 # so a fixed known Sickle address is used there instead (see the
 # OPTIMISM_*/MAINNET_* comments above) — shown for reference/display,
-# not used for per-protocol discovery (each protocol now carries its
-# own 'discovery' mode, since Base mixes dynamic protocols with
-# Aerodrome's known-exists-only one in the same chain).
+# not used for per-protocol discovery (each protocol carries its own
+# 'discovery' mode — Base mixes plain 'dynamic' Uniswap/Pancake with
+# Aerodrome's 'dynamic_aerodrome' gauge-aware path).
 CHAINS = {
     "base": {
         "label": "Base",
