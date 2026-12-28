@@ -101,6 +101,19 @@ MAINNET_KNOWN_TOKEN_IDS = {
 AERODROME_NPM = Web3.to_checksum_address("0x827922686190790b37229fd06084350E74485b72")
 AERODROME_POOL_FACTORY = Web3.to_checksum_address("0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A")
 
+# Aero Slipstream (Base) — deployed with the Oct 22, 2026 Aero merger.
+# Addresses from Aero docs (app.aero.xyz/docs/security) and verified
+# on-chain against NFT 10271677 / pool 0xc5de7f05…533a:
+#   NPM positions()/ownerOf, pool slot0()/ticks()/fee()/unstakedFee(),
+#   factory getPool(tokenA,tokenB,int24), gauge stakedContains + earned.
+# Pool views match legacy Slipstream shapes (12-field NPM positions with
+# tickSpacing, 6-field slot0, 10-field ticks, live fee() in pips). The
+# gauge does NOT: earned() is (account, tokenIds[]) not (account, tokenId),
+# and rewardToken() reverts — emissions are the AERO token below.
+AERO_NPM = Web3.to_checksum_address("0x4857DB576eE0e45F10525eC59527BfD10beeC60b")
+AERO_POOL_FACTORY = Web3.to_checksum_address("0x9CB220581b91b0C83223012FE69688b92aD07a76")
+AERO_TOKEN = Web3.to_checksum_address("0x3f5bF3EdAc59d650D8fDf9657a71F2f904A3a4Ee")
+
 # Reward/staking contracts for emissions tracking. Both confirmed
 # directly against real positions, not assumed:
 #   - Pancake: checked ownerOf() on the live position (#2121660) —
@@ -131,6 +144,19 @@ AERODROME_GAUGE_ABI = [
      "stateMutability": "view", "type": "function"},
     {"inputs": [{"internalType": "address", "name": "depositor", "type": "address"},
                 {"internalType": "uint256", "name": "tokenId", "type": "uint256"}],
+     "name": "stakedContains", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}],
+     "stateMutability": "view", "type": "function"},
+]
+
+# New Aero CLGauge — confirmed live against 0xb16dfcc9…bdea.
+# earned(account, tokenId) and rewardToken() both revert on this gauge.
+AERO_GAUGE_ABI = [
+    {"inputs": [{"internalType": "address", "name": "_account", "type": "address"},
+                {"internalType": "uint256[]", "name": "_tokenIds", "type": "uint256[]"}],
+     "name": "earned", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}],
+     "stateMutability": "view", "type": "function"},
+    {"inputs": [{"internalType": "address", "name": "_depositor", "type": "address"},
+                {"internalType": "uint256", "name": "_tokenId", "type": "uint256"}],
      "name": "stakedContains", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}],
      "stateMutability": "view", "type": "function"},
 ]
@@ -388,6 +414,16 @@ AERODROME_POOL_ABI = [
         "inputs": [],
         "name": "liquidity",
         "outputs": [{"internalType": "uint128", "name": "", "type": "uint128"}],
+        "stateMutability": "view",
+        "type": "function",
+    },
+    {
+        # Aero Slipstream: share of unstaked LP fees withheld, in pips
+        # (live VVV/USDC pool returned 50000 = 5%). Absent on some
+        # legacy pools — callers must tolerate a revert.
+        "inputs": [],
+        "name": "unstakedFee",
+        "outputs": [{"internalType": "uint24", "name": "", "type": "uint24"}],
         "stateMutability": "view",
         "type": "function",
     },
@@ -746,23 +782,28 @@ def fetch_position_pancake_with_rewards(w3, token_id: int) -> dict:
     return p
 
 
-def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None) -> dict:
-    """Aerodrome Slipstream position data. Deliberately NOT a call to
-    fetch_position() with swapped constants — the shapes genuinely
-    differ (tickSpacing vs fee in positions(), a 6-field slot0, a
-    10-field ticks() with fields in different positions), verified
-    directly against aerodrome-finance/slipstream's own interfaces
-    rather than assumed from the Pancake precedent.
+def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None,
+                             npm_address: str = None, factory_address: str = None,
+                             gauge_kind: str = "legacy") -> dict:
+    """Aerodrome / Aero Slipstream position data. Deliberately NOT a
+    call to fetch_position() with swapped constants — the shapes
+    genuinely differ (tickSpacing vs fee in positions(), a 6-field
+    slot0, a 10-field ticks() with fields in different positions),
+    verified directly against the Slipstream interfaces rather than
+    assumed from the Pancake precedent.
 
-    AERO emissions: if sickle_address is given, checks the position's
-    current owner — if it's not the Sickle itself, treats the owner as
-    a gauge and calls its earned(sickle_address, tokenId) directly
-    (mirrors MasterChefV3's pendingCake(), no need to reimplement the
-    rewardGrowthGlobalX128 accrual ourselves). Confirmed NOT uniform
-    even within this one wallet: token 75563925 is staked, 75410120
-    isn't — is_staked and pending_aero reflect each position's actual
-    state, not an assumption."""
-    npm = w3.eth.contract(address=AERODROME_NPM, abi=AERODROME_NPM_ABI)
+    `gauge_kind`:
+      - "legacy": Aerodrome ICLGauge — earned(account, tokenId) and
+        rewardToken().
+      - "aero": post-merger Aero CLGauge — earned(account, tokenIds[])
+        and a fixed AERO reward token (rewardToken() reverts).
+
+    Emissions: if sickle_address is given and owner != Sickle, treat
+    the owner as a gauge and read pending rewards. is_staked reflects
+    each position's actual owner, not a uniform assumption."""
+    npm_address = npm_address or AERODROME_NPM
+    factory_address = factory_address or AERODROME_POOL_FACTORY
+    npm = w3.eth.contract(address=npm_address, abi=AERODROME_NPM_ABI)
     pos = npm.functions.positions(token_id).call()
     (nonce, operator, token0, token1, tick_spacing, tick_lower, tick_upper,
      liquidity, fee_growth_inside0_last, fee_growth_inside1_last,
@@ -771,7 +812,7 @@ def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None) -> d
     sym0, dec0 = _token_meta(w3, token0)
     sym1, dec1 = _token_meta(w3, token1)
 
-    factory = w3.eth.contract(address=AERODROME_POOL_FACTORY, abi=AERODROME_FACTORY_ABI)
+    factory = w3.eth.contract(address=factory_address, abi=AERODROME_FACTORY_ABI)
     pool_address = factory.functions.getPool(token0, token1, tick_spacing).call()
     pool = w3.eth.contract(address=Web3.to_checksum_address(pool_address), abi=AERODROME_POOL_ABI)
 
@@ -780,6 +821,11 @@ def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None) -> d
     sqrt_price = sqrt_price_x96 / (2 ** 96)
     dynamic_fee = pool.functions.fee().call()
     pool_active_liquidity = pool.functions.liquidity().call()
+    unstaked_fee = None
+    try:
+        unstaked_fee = pool.functions.unstakedFee().call()
+    except Exception:
+        pass
 
     fee_growth_global0 = pool.functions.feeGrowthGlobal0X128().call()
     fee_growth_global1 = pool.functions.feeGrowthGlobal1X128().call()
@@ -825,9 +871,14 @@ def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None) -> d
         if owner != sickle_address:
             is_staked = True
             try:
-                gauge = w3.eth.contract(address=owner, abi=AERODROME_GAUGE_ABI)
-                pending_reward_raw = gauge.functions.earned(sickle_address, token_id).call()
-                reward_token_address = gauge.functions.rewardToken().call()
+                if gauge_kind == "aero":
+                    gauge = w3.eth.contract(address=owner, abi=AERO_GAUGE_ABI)
+                    pending_reward_raw = gauge.functions.earned(sickle_address, [token_id]).call()
+                    reward_token_address = AERO_TOKEN
+                else:
+                    gauge = w3.eth.contract(address=owner, abi=AERODROME_GAUGE_ABI)
+                    pending_reward_raw = gauge.functions.earned(sickle_address, token_id).call()
+                    reward_token_address = gauge.functions.rewardToken().call()
             except Exception:
                 pass  # owner wasn't a gauge implementing this interface, or call reverted
 
@@ -847,6 +898,7 @@ def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None) -> d
         # (e.g. 50), and mistaking it for fee_tier would wreck APR math
         # in attach_estimated_apr (fee_tier / 1_000_000).
         "fee_tier": dynamic_fee,
+        "unstaked_fee": unstaked_fee,
         "tick_lower": tick_lower,
         "tick_upper": tick_upper,
         "current_tick": current_tick,
@@ -865,6 +917,16 @@ def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None) -> d
         "uncollected_fees0": live_owed0 / (10 ** dec0),
         "uncollected_fees1": live_owed1 / (10 ** dec1),
     }
+
+
+def fetch_position_aero(w3, token_id: int, sickle_address: str = None) -> dict:
+    """Post-merger Aero Slipstream fetch — same pool/NPM shapes as
+    legacy Aerodrome, different NPM/factory addresses and gauge ABI."""
+    return fetch_position_aerodrome(
+        w3, token_id, sickle_address=sickle_address,
+        npm_address=AERO_NPM, factory_address=AERO_POOL_FACTORY,
+        gauge_kind="aero",
+    )
 
 
 PROTOCOLS = {
@@ -886,6 +948,11 @@ PROTOCOLS = {
         # only keeps ownerOf == Sickle and would drop gauge-staked NFTs.
         "discovery": "dynamic_aerodrome",
         "fetch_fn": fetch_position_aerodrome,
+    },
+    "aero": {
+        "npm": AERO_NPM, "factory": AERO_POOL_FACTORY, "label": "Aero Slipstream",
+        "discovery": "dynamic_aerodrome",
+        "fetch_fn": fetch_position_aero,
     },
 }
 

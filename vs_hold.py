@@ -76,7 +76,7 @@ def _slot0(w3, pool, block):
 def _position_tokens(w3, proto, cfg, tid, block, sickle, out, rewards):
     npm = w3.eth.contract(address=cfg["npm"], abi=POSITIONS_ABI + COLLECT_ABI + ENUM_ABI)
     (_n, _op, t0, t1, fee_or_ts, tl, tu, liq, _g0, _g1, _o0, _o1) = npm.functions.positions(tid).call(block_identifier=block)
-    abi = GETPOOL_ABI if proto == "aerodrome" else GETPOOL_U24_ABI
+    abi = GETPOOL_ABI if proto in ("aerodrome", "aero") else GETPOOL_U24_ABI
     pool = w3.eth.contract(address=cfg["factory"], abi=abi).functions.getPool(t0, t1, fee_or_ts).call(block_identifier=block)
     sp, _tick = _slot0(w3, Web3.to_checksum_address(pool), block)
     a0, a1 = va._amounts_for_liquidity(sp / 2 ** 96, va._tick_to_sqrt_price(tl), va._tick_to_sqrt_price(tu), liq)
@@ -98,6 +98,10 @@ def _position_tokens(w3, proto, cfg, tid, block, sickle, out, rewards):
             g = w3.eth.contract(address=owner, abi=va.AERODROME_GAUGE_ABI)
             _add(rewards, g.functions.rewardToken().call(block_identifier=block),
                  g.functions.earned(sickle, tid).call(block_identifier=block))
+        elif proto == "aero" and owner != sickle:
+            g = w3.eth.contract(address=owner, abi=va.AERO_GAUGE_ABI)
+            _add(rewards, va.AERO_TOKEN,
+                 g.functions.earned(sickle, [tid]).call(block_identifier=block))
     except Exception:
         pass
     return {t0, t1}
@@ -124,7 +128,7 @@ def holdings(w3, chain_key, sickle, block):
                 ids |= {mc.functions.tokenOfOwnerByIndex(sickle, i).call(block_identifier=block) for i in range(n)}
             except Exception:
                 pass
-        if proto == "aerodrome":
+        if proto in ("aerodrome", "aero"):
             # Same dynamic path as portfolio discovery: Alchemy candidates
             # + Sickle-held OR gauge.stakedContains, evaluated at `block`
             # so historical vs_hold windows pick up newly minted /
