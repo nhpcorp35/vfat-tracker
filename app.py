@@ -827,11 +827,13 @@ def enrich_with_usd(positions: list) -> list:
         p["uncollected_fees_usd"] = fees_usd
 
         pending_reward_usd = None
-        if p.get("pending_reward") is not None and p.get("reward_token_address"):
-            reward_price = prices.get(p["reward_token_address"].lower())
-            if reward_price is not None:
-                pending_reward_usd = p["pending_reward"] * reward_price
+        reward_token_price_usd = None
+        if p.get("reward_token_address"):
+            reward_token_price_usd = prices.get(p["reward_token_address"].lower())
+        if p.get("pending_reward") is not None and reward_token_price_usd is not None:
+            pending_reward_usd = p["pending_reward"] * reward_token_price_usd
         p["pending_reward_usd"] = pending_reward_usd
+        p["reward_token_price_usd"] = reward_token_price_usd
 
         # Range bar: convert pool token1/token0 ratios into USD of the
         # volatile token so the $ labels are actual dollars. % away and
@@ -887,21 +889,75 @@ def compute_portfolio_summary(positions: list) -> dict:
     }
 
 
+def _attach_emissions_apr(p: dict) -> None:
+    """Staked Aero/Aerodrome Slipstream APR from live gauge emissions.
+
+    Swap fees go to voters while staked, so fee-volume APR would be
+    wrong. Uses reward_rate_wei × (position_liq / pool_staked_liq) ×
+    reward token USD price. Sets estimated_fees_per_day_usd to the
+    same daily USD so existing hub consumers keep working, and also
+    exposes estimated_rewards_per_day_usd + apr_source=\"emissions\".
+    """
+    p["apr_source"] = "emissions"
+    reward_rate_wei = p.get("reward_rate_wei") or 0
+    pool_staked = p.get("pool_staked_liquidity") or 0
+    value = p.get("position_value_usd")
+    price = p.get("reward_token_price_usd")
+
+    daily_tokens = va.emissions_rewards_per_day(
+        reward_rate_wei,
+        p.get("liquidity") or 0,
+        pool_staked,
+        in_range=bool(p.get("in_range")),
+    )
+    if daily_tokens <= 0 or not value or not price:
+        p["estimated_rewards_per_day_usd"] = 0.0
+        p["estimated_fees_per_day_usd"] = 0.0
+        p["estimated_apr_pct"] = 0.0
+        return
+
+    daily_usd = daily_tokens * price
+    p["estimated_rewards_per_day_usd"] = daily_usd
+    # Downstream (lptracker-hub) already reads estimated_fees_per_day_usd
+    # / estimated_apr_pct — populate those with emissions so the hub
+    # picks up the real APR without a schema change.
+    p["estimated_fees_per_day_usd"] = daily_usd
+    p["estimated_apr_pct"] = (daily_usd / value) * 365 * 100
+
+
 def attach_estimated_apr(positions: list) -> list:
-    """Estimates APR from recent pool fees for THIS position:
-    rolling 24h volume × fee rate × (position liquidity / in-range
-    pool liquidity) / position value × 365. Same shape as
-    $/day × 365 / value — the share step is what turns pool-wide
-    volume into what this concentrated position earns while in range.
+    """Estimates APR for THIS position.
+
+    Unstaked / non-Slipstream: rolling 24h volume × fee rate ×
+    (position liquidity / in-range pool liquidity) / position value
+    × 365. Same shape as $/day × 365 / value.
+
+    Staked Aero / Aerodrome Slipstream: live gauge emissions APR
+    (rewardRate × liquidity share × AERO USD). Swap fees go to voters
+    while staked, so the volume-fee path is skipped.
 
     Available immediately (no wait for 'APR (since tracked)'). Not a
-    promise of future returns: volume and active liquidity move.
+    promise of future returns: volume, emissions, and active liquidity
+    move.
 
     Dedupes by pool_address within one call — positions sharing a pool
     only trigger one 24h volume fetch. get_pool_volume_24h_usd()'s
     cache covers reuse across separate requests."""
     volume_cache_this_call = {}
     for p in positions:
+        # Staked Slipstream: emissions APR (not fee volume).
+        if p.get("is_staked") and p.get("protocol") in ("aerodrome", "aero"):
+            if not p.get("position_value_usd"):
+                p["apr_source"] = "emissions"
+                p["estimated_apr_pct"] = None
+                p["estimated_fees_per_day_usd"] = None
+                p["estimated_rewards_per_day_usd"] = None
+                continue
+            _attach_emissions_apr(p)
+            continue
+
+        p["apr_source"] = "fees"
+        p["estimated_rewards_per_day_usd"] = None
         if not p["in_range"]:
             p["estimated_apr_pct"] = 0.0
             p["estimated_fees_per_day_usd"] = 0.0
@@ -926,14 +982,6 @@ def attach_estimated_apr(positions: list) -> list:
         if volume_24h_usd is None:
             p["estimated_apr_pct"] = None
             p["estimated_fees_per_day_usd"] = None
-            continue
-
-        # Staked Slipstream LPs earn gauge emissions, not swap fees —
-        # applying pool.fee() here would invent a fee APR the position
-        # is not currently collecting.
-        if p.get("is_staked") and p.get("protocol") in ("aerodrome", "aero"):
-            p["estimated_fees_per_day_usd"] = 0.0
-            p["estimated_apr_pct"] = 0.0
             continue
 
         fee_fraction = p["fee_tier"] / 1_000_000

@@ -13,6 +13,9 @@ WETH_BASE = "0x4200000000000000000000000000000000000006"
 USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 CBBTC_BASE = "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf"
 VVV_BASE = "0xacfE6019Ed1A7Dc6f7B508C02d1b04ec88cC21bf"
+AERO_POST_MERGER = "0x3f5bF3EdAc59d650D8fDf9657a71F2f904A3a4Ee"
+AERO_LEGACY = "0x940181a94A35A4569E4529A3CDfB74e38FD98631"
+XAERO = "0x6cdda0e730744dc6ff67654b35350adad05ecee7"
 LONG_TAIL = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 
@@ -30,12 +33,17 @@ class CoinbaseRoutingTestCase(unittest.TestCase):
         self.assertEqual(cg.coinbase_product_for(symbol="VVV"), "VVV-USD")
         self.assertEqual(cg.coinbase_product_for(symbol="SOL"), "SOL-USD")
         self.assertEqual(cg.coinbase_product_for(symbol="TAO"), "TAO-USD")
+        self.assertEqual(cg.coinbase_product_for(symbol="AERO"), "AERO-USD")
+        self.assertEqual(cg.coinbase_product_for(symbol="xAERO"), "AERO-USD")
         self.assertIsNone(cg.coinbase_product_for(symbol="RANDOM"))
 
     def test_product_by_known_address(self):
         self.assertEqual(cg.coinbase_product_for(address=WETH_BASE), "ETH-USD")
         self.assertEqual(cg.coinbase_product_for(address=CBBTC_BASE), "BTC-USD")
         self.assertEqual(cg.coinbase_product_for(address=VVV_BASE), "VVV-USD")
+        self.assertEqual(cg.coinbase_product_for(address=AERO_POST_MERGER), "AERO-USD")
+        self.assertEqual(cg.coinbase_product_for(address=AERO_LEGACY), "AERO-USD")
+        self.assertEqual(cg.coinbase_product_for(address=XAERO), "AERO-USD")
 
     def test_usd_stable_detection(self):
         self.assertTrue(cg.is_usd_stable(symbol="USDC"))

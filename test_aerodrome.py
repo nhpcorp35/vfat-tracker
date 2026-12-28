@@ -414,6 +414,7 @@ class AeroSlipstreamTestCase(unittest.TestCase):
         pool.functions.fee.return_value.call.return_value = live_fee
         pool.functions.unstakedFee.return_value.call.return_value = 50_000
         pool.functions.liquidity.return_value.call.return_value = 10**18
+        pool.functions.stakedLiquidity.return_value.call.return_value = 4 * 10**17
         pool.functions.feeGrowthGlobal0X128.return_value.call.return_value = 0
         pool.functions.feeGrowthGlobal1X128.return_value.call.return_value = 0
         pool.functions.ticks.return_value.call.return_value = (0, 0, 0, 0, 0, 0, 0, 0, 0, True)
@@ -437,7 +438,7 @@ class AeroSlipstreamTestCase(unittest.TestCase):
 
         with patch.object(va, "_token_meta", side_effect=lambda w3, addr: (
             ("AERO", 18) if addr == va.AERO_TOKEN else ("T", 18)
-        )):
+        )), patch.object(va, "slipstream_gauge_reward_rate_wei", return_value=12345):
             result = va.fetch_position_aero(w3, 10271677, sickle_address=AERO_SICKLE)
 
         self.assertEqual(result["fee_tier"], live_fee)
@@ -447,38 +448,10 @@ class AeroSlipstreamTestCase(unittest.TestCase):
         self.assertEqual(result["reward_token_address"], va.AERO_TOKEN)
         self.assertEqual(result["reward_token_symbol"], "AERO")
         self.assertAlmostEqual(result["pending_reward"], pending_raw / 10**18)
+        self.assertEqual(result["pool_staked_liquidity"], 4 * 10**17)
+        self.assertEqual(result["reward_rate_wei"], 12345)
+        self.assertEqual(result["gauge_address"], AERO_GAUGE)
         gauge.functions.earned.assert_called_with(AERO_SICKLE, [10271677])
-
-    def test_staked_aero_estimated_apr_is_zero_fee_apr(self):
-        os.environ.setdefault("PASSWORD", "test-password-secret")
-        if "vs_hold" not in sys.modules:
-            vh_mod = types.ModuleType("vs_hold")
-            vh_mod.compute_vs_hold = lambda *a, **k: {}
-            sys.modules["vs_hold"] = vh_mod
-        if not getattr(va, "CHAINS", None):
-            va.CHAINS = {"base": {"gecko_network": "base", "protocols": {}}}
-        with patch("threading.Thread") as thread_cls:
-            thread_cls.return_value.start = lambda: None
-            if "app" not in sys.modules or not hasattr(sys.modules["app"], "attach_estimated_apr"):
-                import app as tracker
-            else:
-                tracker = sys.modules["app"]
-
-        positions = [{
-            "chain": "base",
-            "protocol": "aero",
-            "pool_address": "0xpool",
-            "in_range": True,
-            "is_staked": True,
-            "pool_active_liquidity": 1_000_000,
-            "liquidity": 100_000,
-            "position_value_usd": 10_000.0,
-            "fee_tier": 646,
-        }]
-        with patch.object(tracker, "get_pool_volume_24h_usd", return_value=1_000_000.0):
-            out = tracker.attach_estimated_apr(positions)
-        self.assertEqual(out[0]["estimated_apr_pct"], 0.0)
-        self.assertEqual(out[0]["estimated_fees_per_day_usd"], 0.0)
 
     def test_unstaked_aero_apr_applies_unstaked_fee_cut(self):
         os.environ.setdefault("PASSWORD", "test-password-secret")
@@ -507,6 +480,284 @@ class AeroSlipstreamTestCase(unittest.TestCase):
         # daily pool fees = 950; share 0.1 → 95; APR = 95/10000*365*100 = 346.75
         self.assertAlmostEqual(out[0]["estimated_fees_per_day_usd"], 95.0)
         self.assertAlmostEqual(out[0]["estimated_apr_pct"], 346.75)
+        self.assertEqual(out[0]["apr_source"], "fees")
+
+
+class AeroEmissionsAprTestCase(unittest.TestCase):
+    """Live gauge emissions APR for staked Aero / Aerodrome positions."""
+
+    def test_emissions_rewards_per_day_in_range(self):
+        # 1 AERO/sec, position owns 10% of staked liquidity → 8640 AERO/day
+        daily = va.emissions_rewards_per_day(
+            reward_rate_wei=10**18,
+            position_liquidity=100,
+            pool_staked_liquidity=1000,
+            in_range=True,
+        )
+        self.assertAlmostEqual(daily, 8640.0)
+
+    def test_emissions_rewards_per_day_out_of_range_is_zero(self):
+        daily = va.emissions_rewards_per_day(
+            reward_rate_wei=10**18,
+            position_liquidity=100,
+            pool_staked_liquidity=1000,
+            in_range=False,
+        )
+        self.assertEqual(daily, 0.0)
+
+    def test_emissions_rewards_per_day_zero_staked_liquidity(self):
+        daily = va.emissions_rewards_per_day(
+            reward_rate_wei=10**18,
+            position_liquidity=100,
+            pool_staked_liquidity=0,
+            in_range=True,
+        )
+        self.assertEqual(daily, 0.0)
+
+    def test_emissions_rewards_per_day_expired_or_zero_rate(self):
+        daily = va.emissions_rewards_per_day(
+            reward_rate_wei=0,
+            position_liquidity=100,
+            pool_staked_liquidity=1000,
+            in_range=True,
+        )
+        self.assertEqual(daily, 0.0)
+
+    def test_legacy_gauge_reward_rate_zero_when_epoch_ended(self):
+        gauge = MagicMock()
+        gauge.functions.periodFinish.return_value.call.return_value = 1_000
+        gauge.functions.rewardRate.return_value.call.return_value = 5 * 10**18
+
+        w3 = MagicMock()
+        w3.eth.contract.return_value = gauge
+        w3.eth.get_block.return_value = {"timestamp": 2_000}  # past periodFinish
+
+        rate = va.legacy_gauge_reward_rate_wei(w3, AERO_GAUGE)
+        self.assertEqual(rate, 0)
+        gauge.functions.rewardRate.assert_not_called()
+
+    def test_legacy_gauge_reward_rate_reads_when_epoch_active(self):
+        gauge = MagicMock()
+        gauge.functions.periodFinish.return_value.call.return_value = 3_000
+        gauge.functions.rewardRate.return_value.call.return_value = 7 * 10**17
+
+        w3 = MagicMock()
+        w3.eth.contract.return_value = gauge
+        w3.eth.get_block.return_value = {"timestamp": 2_000}
+
+        rate = va.legacy_gauge_reward_rate_wei(w3, AERO_GAUGE)
+        self.assertEqual(rate, 7 * 10**17)
+
+    def test_leaf_voter_point_vp_applies_slope_decay(self):
+        # bias=1000, slope=10/sec, 20s elapsed → bias_now=800 + permanent=50
+        vp = va._leaf_voter_point_vp((1000, 10, 100, 50), now_ts=120)
+        self.assertEqual(vp, 850)
+
+    def test_leaf_voter_reward_rate_wei(self):
+        gauge = MagicMock()
+        gauge.functions.voter.return_value.call.return_value = "0xVoter"
+
+        voter = MagicMock()
+        voter.functions.isActivated.return_value.call.return_value = True
+        voter.functions.emissionsPerVP.return_value.call.return_value = 10**10  # 1e10
+        # gaugeStates → point at index 8: bias=1e18, slope=0, ts=now, permanent=1e18
+        # VP = 2e18; rate = 1e10 * 2e18 / 1e18 = 2e10
+        voter.functions.gaugeStates.return_value.call.return_value = (
+            0, 0, 0, True, True, 0, 0, 0, (10**18, 0, 1_000, 10**18)
+        )
+
+        def contract_side_effect(address, abi=None):
+            names = {
+                (i.get("name") if isinstance(i, dict) else None)
+                for i in (abi or [])
+            }
+            if "emissionsPerVP" in names:
+                return voter
+            return gauge
+
+        w3 = MagicMock()
+        w3.eth.contract.side_effect = contract_side_effect
+        w3.eth.get_block.return_value = {"timestamp": 1_000}
+
+        rate = va.leaf_voter_reward_rate_wei(w3, AERO_GAUGE)
+        self.assertEqual(rate, 2 * 10**10)
+
+    def _load_tracker(self):
+        os.environ.setdefault("PASSWORD", "test-password-secret")
+        if "vs_hold" not in sys.modules:
+            vh_mod = types.ModuleType("vs_hold")
+            vh_mod.compute_vs_hold = lambda *a, **k: {}
+            sys.modules["vs_hold"] = vh_mod
+        if not getattr(va, "CHAINS", None):
+            va.CHAINS = {"base": {"gecko_network": "base", "protocols": {}}}
+        with patch("threading.Thread") as thread_cls:
+            thread_cls.return_value.start = lambda: None
+            if "app" not in sys.modules or not hasattr(sys.modules["app"], "attach_estimated_apr"):
+                import app as tracker
+            else:
+                tracker = sys.modules["app"]
+        return tracker
+
+    def test_attach_estimated_apr_staked_aero_uses_emissions(self):
+        tracker = self._load_tracker()
+        # rate 1 AERO/sec, 10% of staked liq, $0.50/AERO, $100 position
+        # daily tokens = 8640; daily USD = 4320; APR = 4320/100*365*100 = 1_576_800%
+        positions = [{
+            "chain": "base",
+            "protocol": "aero",
+            "pool_address": "0xpool",
+            "in_range": True,
+            "is_staked": True,
+            "liquidity": 100_000,
+            "pool_staked_liquidity": 1_000_000,
+            "pool_active_liquidity": 1_000_000,
+            "position_value_usd": 100.0,
+            "reward_rate_wei": 10**18,
+            "reward_token_price_usd": 0.50,
+            "fee_tier": 646,
+        }]
+        with patch.object(tracker, "get_pool_volume_24h_usd", return_value=1_000_000.0) as vol:
+            out = tracker.attach_estimated_apr(positions)
+        vol.assert_not_called()  # staked emissions path skips fee volume
+        self.assertEqual(out[0]["apr_source"], "emissions")
+        self.assertAlmostEqual(out[0]["estimated_rewards_per_day_usd"], 4320.0)
+        self.assertAlmostEqual(out[0]["estimated_fees_per_day_usd"], 4320.0)
+        self.assertAlmostEqual(out[0]["estimated_apr_pct"], 1_576_800.0)
+
+    def test_attach_estimated_apr_staked_out_of_range_is_zero(self):
+        tracker = self._load_tracker()
+        positions = [{
+            "chain": "base",
+            "protocol": "aero",
+            "pool_address": "0xpool",
+            "in_range": False,
+            "is_staked": True,
+            "liquidity": 100_000,
+            "pool_staked_liquidity": 1_000_000,
+            "position_value_usd": 100.0,
+            "reward_rate_wei": 10**18,
+            "reward_token_price_usd": 0.50,
+        }]
+        out = tracker.attach_estimated_apr(positions)
+        self.assertEqual(out[0]["apr_source"], "emissions")
+        self.assertEqual(out[0]["estimated_apr_pct"], 0.0)
+        self.assertEqual(out[0]["estimated_rewards_per_day_usd"], 0.0)
+        self.assertEqual(out[0]["estimated_fees_per_day_usd"], 0.0)
+
+    def test_attach_estimated_apr_staked_expired_epoch_is_zero(self):
+        tracker = self._load_tracker()
+        positions = [{
+            "chain": "base",
+            "protocol": "aerodrome",
+            "pool_address": "0xpool",
+            "in_range": True,
+            "is_staked": True,
+            "liquidity": 100_000,
+            "pool_staked_liquidity": 1_000_000,
+            "position_value_usd": 100.0,
+            "reward_rate_wei": 0,  # periodFinish passed / inactive gauge
+            "reward_token_price_usd": 0.50,
+        }]
+        out = tracker.attach_estimated_apr(positions)
+        self.assertEqual(out[0]["estimated_apr_pct"], 0.0)
+        self.assertEqual(out[0]["estimated_rewards_per_day_usd"], 0.0)
+
+    def test_attach_estimated_apr_staked_zero_staked_liquidity(self):
+        tracker = self._load_tracker()
+        positions = [{
+            "chain": "base",
+            "protocol": "aero",
+            "pool_address": "0xpool",
+            "in_range": True,
+            "is_staked": True,
+            "liquidity": 100_000,
+            "pool_staked_liquidity": 0,
+            "position_value_usd": 100.0,
+            "reward_rate_wei": 10**18,
+            "reward_token_price_usd": 0.50,
+        }]
+        out = tracker.attach_estimated_apr(positions)
+        self.assertEqual(out[0]["estimated_apr_pct"], 0.0)
+
+    def test_pending_reward_usd_from_aero_price(self):
+        tracker = self._load_tracker()
+        positions = [{
+            "chain": "base",
+            "protocol": "aero",
+            "token0": {"address": "0xusdc", "symbol": "USDC"},
+            "token1": {"address": "0xvvv", "symbol": "VVV"},
+            "amount0": 10.0,
+            "amount1": 1.0,
+            "uncollected_fees0": 0.0,
+            "uncollected_fees1": 0.0,
+            "current_price": 1.0,
+            "price_lower": 0.5,
+            "price_upper": 1.5,
+            "reward_token_address": va.AERO_TOKEN,
+            "reward_token_symbol": "AERO",
+            "pending_reward": 2.5,
+            "in_range": True,
+        }]
+        prices = {
+            "0xusdc": 1.0,
+            "0xvvv": 40.0,
+            va.AERO_TOKEN.lower(): 0.40,
+        }
+        with patch.object(tracker, "get_token_prices_usd", return_value=prices):
+            # enrich_with_usd groups by chain; CHAINS must include gecko_network
+            if "base" not in getattr(va, "CHAINS", {}):
+                va.CHAINS = {"base": {"gecko_network": "base", "protocols": {}}}
+            out = tracker.enrich_with_usd(positions)
+        self.assertAlmostEqual(out[0]["pending_reward_usd"], 1.0)
+        self.assertAlmostEqual(out[0]["reward_token_price_usd"], 0.40)
+
+    def test_fetch_position_aero_sets_staked_liquidity_and_reward_rate(self):
+        npm = MagicMock()
+        npm.functions.positions.return_value.call.return_value = _pos(
+            liquidity=132729048583666, tick_spacing=50
+        )
+        npm.functions.ownerOf.return_value.call.return_value = AERO_GAUGE
+
+        factory = MagicMock()
+        factory.functions.getPool.return_value.call.return_value = (
+            "0xc5de7f0514e7531dea5d71a30597c4cf131f533a"
+        )
+
+        pool = MagicMock()
+        pool.functions.slot0.return_value.call.return_value = (2**96, 0, 0, 0, 0, True)
+        pool.functions.fee.return_value.call.return_value = 500
+        pool.functions.unstakedFee.return_value.call.return_value = 50_000
+        pool.functions.liquidity.return_value.call.return_value = 10**18
+        pool.functions.stakedLiquidity.return_value.call.return_value = 5 * 10**17
+        pool.functions.feeGrowthGlobal0X128.return_value.call.return_value = 0
+        pool.functions.feeGrowthGlobal1X128.return_value.call.return_value = 0
+        pool.functions.ticks.return_value.call.return_value = (0, 0, 0, 0, 0, 0, 0, 0, 0, True)
+
+        gauge = MagicMock()
+        gauge.functions.earned.return_value.call.return_value = 10**17
+
+        def contract_side_effect(address, abi=None):
+            if address == va.AERO_NPM:
+                return npm
+            if address == va.AERO_POOL_FACTORY:
+                return factory
+            if address == AERO_GAUGE:
+                return gauge
+            return pool
+
+        w3 = MagicMock()
+        w3.eth.contract.side_effect = contract_side_effect
+
+        with patch.object(va, "_token_meta", side_effect=lambda w3, addr: (
+            ("AERO", 18) if addr == va.AERO_TOKEN else ("T", 18)
+        )), patch.object(va, "slipstream_gauge_reward_rate_wei", return_value=250_860_163_123_809_051):
+            result = va.fetch_position_aero(w3, 10271677, sickle_address=AERO_SICKLE)
+
+        self.assertTrue(result["is_staked"])
+        self.assertEqual(result["pool_staked_liquidity"], 5 * 10**17)
+        self.assertEqual(result["reward_rate_wei"], 250_860_163_123_809_051)
+        self.assertEqual(result["gauge_address"], AERO_GAUGE)
+        self.assertAlmostEqual(result["pending_reward"], 0.1)
 
 
 if __name__ == "__main__":

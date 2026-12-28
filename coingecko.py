@@ -60,6 +60,7 @@ _COINBASE_PRODUCT_BY_SYMBOL: dict[str, str] = {
     "SOL": "SOL-USD",
     "TAO": "TAO-USD",
     "AERO": "AERO-USD",
+    "XAERO": "AERO-USD",
     "CAKE": "CAKE-USD",
     "OP": "OP-USD",
 }
@@ -76,6 +77,12 @@ _COINBASE_PRODUCT_BY_ADDRESS: dict[str, str] = {
     "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599": "BTC-USD",
     # VVV (Venice Token) — Base
     "0xacfe6019ed1a7dc6f7b508c02d1b04ec88cc21bf": "VVV-USD",
+    # AERO — pre-merger Aerodrome token (Base)
+    "0x940181a94a35a4569e4529a3cdfb74e38fd98631": "AERO-USD",
+    # AERO — post-merger Aero token used as Slipstream gauge emissions
+    "0x3f5bf3edac59d650d8fdf9657a71f2f904a3a4ee": "AERO-USD",
+    # xAERO receipt token (LeafVoter emissions mint) — 1:1 with AERO spot
+    "0x6cdda0e730744dc6ff67654b35350adad05ecee7": "AERO-USD",
 }
 
 # USD-pegged stables — same set used for range-bar quoting in app.py.

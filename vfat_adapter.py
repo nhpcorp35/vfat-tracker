@@ -146,10 +146,19 @@ AERODROME_GAUGE_ABI = [
                 {"internalType": "uint256", "name": "tokenId", "type": "uint256"}],
      "name": "stakedContains", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}],
      "stateMutability": "view", "type": "function"},
+    # Legacy ICLGauge emissions rate (wei/sec). Absent / reverts on
+    # post-merger Aero gauges — those use LeafVoter instead.
+    {"inputs": [], "name": "rewardRate", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}],
+     "stateMutability": "view", "type": "function"},
+    {"inputs": [], "name": "periodFinish", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}],
+     "stateMutability": "view", "type": "function"},
 ]
 
 # New Aero CLGauge — confirmed live against 0xb16dfcc9…bdea.
 # earned(account, tokenId) and rewardToken() both revert on this gauge.
+# Emissions rate is NOT on the gauge (rewardRate/periodFinish were removed
+# post-merger); it comes from LeafVoter via voter() — see
+# slipstream_gauge_reward_rate_wei().
 AERO_GAUGE_ABI = [
     {"inputs": [{"internalType": "address", "name": "_account", "type": "address"},
                 {"internalType": "uint256[]", "name": "_tokenIds", "type": "uint256[]"}],
@@ -158,6 +167,40 @@ AERO_GAUGE_ABI = [
     {"inputs": [{"internalType": "address", "name": "_depositor", "type": "address"},
                 {"internalType": "uint256", "name": "_tokenId", "type": "uint256"}],
      "name": "stakedContains", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}],
+     "stateMutability": "view", "type": "function"},
+    {"inputs": [], "name": "voter", "outputs": [{"internalType": "address", "name": "", "type": "address"}],
+     "stateMutability": "view", "type": "function"},
+]
+
+# LeafVoter — post-merger emissions source. Instantaneous gauge reward
+# rate (wei/sec) = emissionsPerVP * currentVotingPower / 1e18, verified
+# live against gauge 0xb16dfcc9…bdea matching projectedCumulativeRewardShare
+# growth (~0.25 AERO/s on that gauge at check time).
+LEAF_VOTER_ABI = [
+    {"inputs": [], "name": "emissionsPerVP",
+     "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}],
+     "stateMutability": "view", "type": "function"},
+    {"inputs": [{"internalType": "address", "name": "_gauge", "type": "address"}],
+     "name": "isActivated", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}],
+     "stateMutability": "view", "type": "function"},
+    {"inputs": [{"internalType": "address", "name": "_gauge", "type": "address"}],
+     "name": "gaugeStates",
+     "outputs": [
+         {"internalType": "uint128", "name": "_ceiling", "type": "uint128"},
+         {"internalType": "uint128", "name": "_claimed", "type": "uint128"},
+         {"internalType": "uint48", "name": "_lastSettlement", "type": "uint48"},
+         {"internalType": "bool", "name": "_isRegistered", "type": "bool"},
+         {"internalType": "bool", "name": "_isActivated", "type": "bool"},
+         {"internalType": "uint128", "name": "_surplus", "type": "uint128"},
+         {"internalType": "uint256", "name": "_lastIndex", "type": "uint256"},
+         {"internalType": "uint256", "name": "_lastTimeIndex", "type": "uint256"},
+         {"components": [
+             {"internalType": "int128", "name": "bias", "type": "int128"},
+             {"internalType": "int128", "name": "slope", "type": "int128"},
+             {"internalType": "uint48", "name": "ts", "type": "uint48"},
+             {"internalType": "uint128", "name": "permanentStakeBalance", "type": "uint128"},
+         ], "internalType": "struct ILeafVoter.Point", "name": "_point", "type": "tuple"},
+     ],
      "stateMutability": "view", "type": "function"},
 ]
 
@@ -413,6 +456,16 @@ AERODROME_POOL_ABI = [
         # Aerodrome has surprised us twice already tonight.
         "inputs": [],
         "name": "liquidity",
+        "outputs": [{"internalType": "uint128", "name": "", "type": "uint128"}],
+        "stateMutability": "view",
+        "type": "function",
+    },
+    {
+        # In-range staked liquidity only — the denominator for a
+        # staked position's share of gauge emissions. Verified live on
+        # VVV/USDC pool 0xc5de7f05…533a (distinct from liquidity()).
+        "inputs": [],
+        "name": "stakedLiquidity",
         "outputs": [{"internalType": "uint128", "name": "", "type": "uint128"}],
         "stateMutability": "view",
         "type": "function",
@@ -782,6 +835,102 @@ def fetch_position_pancake_with_rewards(w3, token_id: int) -> dict:
     return p
 
 
+def _leaf_voter_point_vp(point, now_ts: int) -> int:
+    """Current voting power from a LeafVoter Point (bias/slope/ts/permanent)."""
+    if point is None:
+        return 0
+    # web3 may return a tuple/list or an AttributeDict-like object.
+    if hasattr(point, "bias"):
+        bias, slope, ts, permanent = point.bias, point.slope, point.ts, point.permanentStakeBalance
+    else:
+        bias, slope, ts, permanent = point[0], point[1], point[2], point[3]
+    bias = int(bias)
+    slope = int(slope)
+    ts = int(ts)
+    permanent = int(permanent)
+    elapsed = max(0, int(now_ts) - ts)
+    bias_now = bias - slope * elapsed
+    if bias_now < 0:
+        bias_now = 0
+    return bias_now + permanent
+
+
+def leaf_voter_reward_rate_wei(w3, gauge_address: str) -> int:
+    """Instantaneous emissions rate (wei/sec) for a post-merger Aero gauge.
+
+    LeafVoter has no rewardRate() — rate = emissionsPerVP * VP / 1e18,
+    where VP is the gauge's decaying+permanent voting power at now.
+    Returns 0 when the gauge is inactive or has no voting power.
+    """
+    gauge = w3.eth.contract(
+        address=Web3.to_checksum_address(gauge_address), abi=AERO_GAUGE_ABI
+    )
+    voter_addr = gauge.functions.voter().call()
+    voter = w3.eth.contract(address=Web3.to_checksum_address(voter_addr), abi=LEAF_VOTER_ABI)
+    if not voter.functions.isActivated(gauge_address).call():
+        return 0
+    emissions_per_vp = int(voter.functions.emissionsPerVP().call())
+    if emissions_per_vp == 0:
+        return 0
+    state = voter.functions.gaugeStates(gauge_address).call()
+    # outputs: ceiling, claimed, lastSettlement, isRegistered, isActivated,
+    # surplus, lastIndex, lastTimeIndex, point
+    point = state[8] if len(state) > 8 else state[-1]
+    now_ts = int(w3.eth.get_block("latest")["timestamp"])
+    vp = _leaf_voter_point_vp(point, now_ts)
+    if vp <= 0:
+        return 0
+    return emissions_per_vp * vp // (10 ** 18)
+
+
+def legacy_gauge_reward_rate_wei(w3, gauge_address: str) -> int:
+    """Legacy ICLGauge rewardRate (wei/sec), zeroed when the epoch ended."""
+    gauge = w3.eth.contract(
+        address=Web3.to_checksum_address(gauge_address), abi=AERODROME_GAUGE_ABI
+    )
+    period_finish = int(gauge.functions.periodFinish().call())
+    now_ts = int(w3.eth.get_block("latest")["timestamp"])
+    if now_ts >= period_finish:
+        return 0
+    return int(gauge.functions.rewardRate().call())
+
+
+def slipstream_gauge_reward_rate_wei(w3, gauge_address: str, gauge_kind: str = "aero") -> int:
+    """Effective AERO/xAERO emissions rate (wei/sec) for a Slipstream gauge.
+
+    - aero (post-merger): LeafVoter emissionsPerVP × voting power
+    - legacy: gauge.rewardRate() if periodFinish > now, else 0
+    """
+    try:
+        if gauge_kind == "aero":
+            return leaf_voter_reward_rate_wei(w3, gauge_address)
+        return legacy_gauge_reward_rate_wei(w3, gauge_address)
+    except Exception:
+        return 0
+
+
+def emissions_rewards_per_day(
+    reward_rate_wei: int,
+    position_liquidity: int,
+    pool_staked_liquidity: int,
+    *,
+    in_range: bool,
+) -> float:
+    """Daily reward tokens for a staked in-range position.
+
+    daily = (rewardRate / 1e18) * 86400 * (position_liq / pool_staked_liq)
+    Zero when out of range, no staked liquidity, or no emissions rate.
+    """
+    if (
+        not in_range
+        or not reward_rate_wei
+        or not pool_staked_liquidity
+        or not position_liquidity
+    ):
+        return 0.0
+    return (reward_rate_wei / 1e18) * 86400 * (position_liquidity / pool_staked_liquidity)
+
+
 def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None,
                              npm_address: str = None, factory_address: str = None,
                              gauge_kind: str = "legacy") -> dict:
@@ -821,6 +970,11 @@ def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None,
     sqrt_price = sqrt_price_x96 / (2 ** 96)
     dynamic_fee = pool.functions.fee().call()
     pool_active_liquidity = pool.functions.liquidity().call()
+    pool_staked_liquidity = None
+    try:
+        pool_staked_liquidity = int(pool.functions.stakedLiquidity().call())
+    except Exception:
+        pass
     unstaked_fee = None
     try:
         unstaked_fee = pool.functions.unstakedFee().call()
@@ -866,10 +1020,13 @@ def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None,
     is_staked = False
     pending_reward_raw = None
     reward_token_address = None
+    gauge_address = None
+    reward_rate_wei = None
     if sickle_address is not None:
         owner = npm.functions.ownerOf(token_id).call()
         if owner != sickle_address:
             is_staked = True
+            gauge_address = owner
             try:
                 if gauge_kind == "aero":
                     gauge = w3.eth.contract(address=owner, abi=AERO_GAUGE_ABI)
@@ -881,6 +1038,7 @@ def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None,
                     reward_token_address = gauge.functions.rewardToken().call()
             except Exception:
                 pass  # owner wasn't a gauge implementing this interface, or call reverted
+            reward_rate_wei = slipstream_gauge_reward_rate_wei(w3, owner, gauge_kind)
 
     pending_reward = None
     reward_token_symbol = None
@@ -905,12 +1063,15 @@ def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None,
         "in_range": in_range,
         "liquidity": liquidity,
         "pool_active_liquidity": pool_active_liquidity,
+        "pool_staked_liquidity": pool_staked_liquidity,
         "amount0": amt0_raw / (10 ** dec0),
         "amount1": amt1_raw / (10 ** dec1),
         "current_price": current_price,
         "price_lower": price_lower,
         "price_upper": price_upper,
         "is_staked": is_staked,
+        "gauge_address": gauge_address,
+        "reward_rate_wei": reward_rate_wei,
         "reward_token_address": reward_token_address,
         "reward_token_symbol": reward_token_symbol,
         "pending_reward": pending_reward,
