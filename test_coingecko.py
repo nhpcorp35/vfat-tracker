@@ -1,4 +1,7 @@
-"""Tests for CoinGecko Pro / GeckoTerminal onchain routing and stale caches."""
+"""Tests for CoinGecko Pro / GeckoTerminal onchain routing and stale caches.
+
+Long-tail / unmapped addresses still hit the Gecko path (Coinbase is covered
+in test_coinbase_prices.py)."""
 
 import os
 import time
