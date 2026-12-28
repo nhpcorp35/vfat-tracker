@@ -43,7 +43,6 @@ if "vfat_adapter" not in sys.modules:
     va_mod.CAKE_TOKEN_BASE = "0x0000000000000000000000000000000000000000"
     va_mod.MASTERCHEF_V3_ABI = []
     va_mod.AERODROME_GAUGE_ABI = []
-    va_mod.AERODROME_KNOWN_TOKEN_IDS = []
     sys.modules["vfat_adapter"] = va_mod
 
 if "vs_hold" not in sys.modules:

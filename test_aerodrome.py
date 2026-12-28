@@ -1,0 +1,354 @@
+"""Aerodrome Slipstream: dynamic discovery + fee_tier / estimated APR.
+
+Covers the gap that left newly minted Slipstream positions invisible:
+BASE_PROTOCOLS["aerodrome"] used known_exists_only + a hardcoded
+tokenId list. Discovery must pick up Sickle-held AND gauge-staked
+positions, drop burned / zero-liquidity / transferred-away ones, and
+fee_tier must come from pool.fee() (not positions()' tickSpacing).
+"""
+from __future__ import annotations
+
+import os
+import sys
+import types
+import unittest
+from unittest.mock import MagicMock, patch
+
+# Stub web3 before importing vfat_adapter (same pattern as test_vs_hold).
+# to_checksum_address is called at module import for every constant.
+if "web3" not in sys.modules:
+    web3_mod = types.ModuleType("web3")
+
+    class _Web3:
+        @staticmethod
+        def to_checksum_address(addr):
+            return addr
+
+        class HTTPProvider:
+            def __init__(self, *a, **k):
+                pass
+
+        def __init__(self, *a, **k):
+            pass
+
+        def is_connected(self):
+            return False
+
+    web3_mod.Web3 = _Web3
+    sys.modules["web3"] = web3_mod
+
+# Always load the real adapter — other tests may have left a stub.
+_prior_va = sys.modules.get("vfat_adapter")
+if _prior_va is not None and not hasattr(_prior_va, "discover_aerodrome_token_ids"):
+    del sys.modules["vfat_adapter"]
+
+import vfat_adapter as va  # noqa: E402
+
+
+SICKLE = "0xSickle0000000000000000000000000000000001"
+GAUGE = "0xGauge00000000000000000000000000000000001"
+OTHER = "0xOther00000000000000000000000000000000001"
+NPM = va.AERODROME_NPM
+
+# positions() tuple: nonce, operator, t0, t1, tickSpacing, tl, tu, liquidity, ...
+def _pos(liquidity, tick_spacing=50):
+    return (
+        0,
+        "0x0",
+        "0xToken0",
+        "0xToken1",
+        tick_spacing,
+        -100,
+        100,
+        liquidity,
+        0,
+        0,
+        0,
+        0,
+    )
+
+
+class FakeFn:
+    def __init__(self, value=None, side_effect=None):
+        self._value = value
+        self._side_effect = side_effect
+
+    def call(self, *a, **k):
+        if self._side_effect is not None:
+            return self._side_effect(*a, **k)
+        return self._value
+
+
+class FakeContract:
+    """Minimal eth.contract stand-in; functions.<name>() returns FakeFn."""
+
+    def __init__(self, address, owners=None, positions=None, staked=None):
+        self.address = address
+        self._owners = owners or {}
+        self._positions = positions or {}
+        self._staked = staked or {}  # (depositor, tid) -> bool
+
+        class _Fns:
+            pass
+
+        self.functions = _Fns()
+        self.functions.ownerOf = lambda tid: FakeFn(
+            side_effect=lambda **kw: self._owner_of(tid)
+        )
+        self.functions.positions = lambda tid: FakeFn(
+            side_effect=lambda **kw: self._positions_of(tid)
+        )
+        self.functions.stakedContains = lambda depositor, tid: FakeFn(
+            side_effect=lambda **kw: self._staked.get((depositor, tid), False)
+        )
+        self.functions.earned = lambda account, tid: FakeFn(value=0)
+        self.functions.rewardToken = lambda: FakeFn(value="0xAERO")
+
+    def _owner_of(self, tid):
+        if tid not in self._owners:
+            raise Exception("ERC721: invalid token ID — nonexistent token")
+        return self._owners[tid]
+
+    def _positions_of(self, tid):
+        if tid not in self._positions:
+            raise Exception("no position")
+        return self._positions[tid]
+
+
+class FakeProvider:
+    def __init__(self, transfers_by_page):
+        # list of pages; each page is a list of token-id ints
+        self._pages = transfers_by_page
+
+    def make_request(self, method, params):
+        assert method == "alchemy_getAssetTransfers"
+        p = params[0]
+        page_key = p.get("pageKey")
+        idx = int(page_key) if page_key else 0
+        ids = self._pages[idx] if idx < len(self._pages) else []
+        transfers = [{"erc721TokenId": hex(tid)} for tid in ids]
+        result = {"transfers": transfers}
+        if idx + 1 < len(self._pages):
+            result["pageKey"] = str(idx + 1)
+        return {"result": result}
+
+
+class FakeEth:
+    def __init__(self, contracts):
+        self._contracts = contracts  # address -> FakeContract
+
+    def contract(self, address, abi=None):
+        key = address
+        if key not in self._contracts:
+            # Unknown address acting as a non-gauge owner: stakedContains reverts
+            c = FakeContract(address)
+            c.functions.stakedContains = lambda *a: FakeFn(
+                side_effect=lambda **kw: (_ for _ in ()).throw(Exception("not a gauge"))
+            )
+            return c
+        return self._contracts[key]
+
+
+class FakeW3:
+    def __init__(self, provider, contracts):
+        self.provider = provider
+        self.eth = FakeEth(contracts)
+
+
+class DiscoverAerodromeTestCase(unittest.TestCase):
+    def _run(self, candidate_ids, owners, positions, staked=None, gauge_address=GAUGE):
+        npm = FakeContract(NPM, owners=owners, positions=positions)
+        contracts = {NPM: npm}
+        if staked is not None:
+            contracts[gauge_address] = FakeContract(
+                gauge_address, owners={}, positions={}, staked=staked
+            )
+        w3 = FakeW3(FakeProvider([candidate_ids]), contracts)
+        return va.discover_aerodrome_token_ids(w3, SICKLE, NPM)
+
+    def test_includes_unstaked_sickle_held_position(self):
+        ids = self._run(
+            candidate_ids=[101],
+            owners={101: SICKLE},
+            positions={101: _pos(liquidity=1_000)},
+        )
+        self.assertEqual(ids, [101])
+
+    def test_includes_gauge_staked_when_staked_contains(self):
+        ids = self._run(
+            candidate_ids=[202],
+            owners={202: GAUGE},
+            positions={202: _pos(liquidity=2_000)},
+            staked={(SICKLE, 202): True},
+        )
+        self.assertEqual(ids, [202])
+
+    def test_excludes_gauge_held_nft_staked_by_someone_else(self):
+        """Avoid false positives: same gauge, different depositor."""
+        ids = self._run(
+            candidate_ids=[303],
+            owners={303: GAUGE},
+            positions={303: _pos(liquidity=3_000)},
+            staked={(OTHER, 303): True, (SICKLE, 303): False},
+        )
+        self.assertEqual(ids, [])
+
+    def test_excludes_zero_liquidity_closed_position(self):
+        ids = self._run(
+            candidate_ids=[404],
+            owners={404: SICKLE},
+            positions={404: _pos(liquidity=0)},
+        )
+        self.assertEqual(ids, [])
+
+    def test_excludes_burned_nonexistent_token(self):
+        # Candidate from a past Transfer-to, but NFT was burned.
+        ids = self._run(
+            candidate_ids=[505],
+            owners={},  # ownerOf raises nonexistent
+            positions={505: _pos(liquidity=1)},
+        )
+        self.assertEqual(ids, [])
+
+    def test_excludes_transferred_away_to_non_gauge(self):
+        ids = self._run(
+            candidate_ids=[606],
+            owners={606: OTHER},
+            positions={606: _pos(liquidity=1_000)},
+        )
+        self.assertEqual(ids, [])
+
+    def test_mixed_candidates_filter_cleanly(self):
+        ids = self._run(
+            candidate_ids=[1, 2, 3, 4, 5],
+            owners={
+                1: SICKLE,   # unstaked keep
+                2: GAUGE,    # our stake keep
+                3: GAUGE,    # someone else's stake drop
+                4: SICKLE,   # zero liq drop
+                # 5 burned — absent from owners
+            },
+            positions={
+                1: _pos(100),
+                2: _pos(200),
+                3: _pos(300),
+                4: _pos(0),
+                5: _pos(500),
+            },
+            staked={(SICKLE, 2): True, (SICKLE, 3): False},
+        )
+        self.assertEqual(ids, [1, 2])
+
+    def test_protocol_config_uses_dynamic_aerodrome(self):
+        cfg = va.PROTOCOLS["aerodrome"]
+        self.assertEqual(cfg["discovery"], "dynamic_aerodrome")
+        self.assertNotIn("known_token_ids", cfg)
+
+
+class AerodromeFeeTierAprTestCase(unittest.TestCase):
+    """fee_tier must be pool.fee(), never positions()' tickSpacing."""
+
+    def test_fetch_position_aerodrome_sets_fee_tier_from_pool_fee(self):
+        tick_spacing = 50  # what positions() returns in the fee slot on Uniswap forks
+        live_fee = 500     # 0.05% — what pool.fee() returns
+
+        npm = MagicMock()
+        npm.functions.positions.return_value.call.return_value = _pos(
+            liquidity=1_000, tick_spacing=tick_spacing
+        )
+        npm.functions.ownerOf.return_value.call.return_value = SICKLE
+
+        factory = MagicMock()
+        factory.functions.getPool.return_value.call.return_value = "0xPool"
+
+        pool = MagicMock()
+        # slot0: sqrtPriceX96, tick, ...
+        pool.functions.slot0.return_value.call.return_value = (
+            2**96, 0, 0, 0, 0, True
+        )
+        pool.functions.fee.return_value.call.return_value = live_fee
+        pool.functions.liquidity.return_value.call.return_value = 10_000
+        pool.functions.feeGrowthGlobal0X128.return_value.call.return_value = 0
+        pool.functions.feeGrowthGlobal1X128.return_value.call.return_value = 0
+        # ticks: Aerodrome 10-field shape; feeGrowthOutside at idx 3,4
+        tick_data = (0, 0, 0, 0, 0, 0, 0, 0, 0, True)
+        pool.functions.ticks.return_value.call.return_value = tick_data
+
+        def contract_side_effect(address, abi=None):
+            if address == va.AERODROME_NPM:
+                return npm
+            if address == va.AERODROME_POOL_FACTORY:
+                return factory
+            return pool
+
+        w3 = MagicMock()
+        w3.eth.contract.side_effect = contract_side_effect
+
+        with patch.object(va, "_token_meta", return_value=("T0", 18)):
+            result = va.fetch_position_aerodrome(w3, 999, sickle_address=SICKLE)
+
+        self.assertEqual(result["fee_tier"], live_fee)
+        self.assertNotEqual(result["fee_tier"], tick_spacing)
+        # Sanity: APR fee fraction uses Uniswap-style 1e-6 units
+        self.assertEqual(result["fee_tier"] / 1_000_000, 0.0005)
+        self.assertNotEqual(tick_spacing / 1_000_000, 0.0005)
+
+    def test_attach_estimated_apr_uses_fee_tier_not_tick_spacing(self):
+        """Import attach_estimated_apr via app with the same stubs other
+        app tests use, and confirm Aerodrome-style fee_tier=500 yields
+        the 0.05% fee fraction (tickSpacing=50 would be 100x too small)."""
+        os.environ.setdefault("PASSWORD", "test-password-secret")
+        os.environ.pop("SESSION_SECRET", None)
+        os.environ.pop("USERNAME", None)
+
+        if "vs_hold" not in sys.modules:
+            vh_mod = types.ModuleType("vs_hold")
+            vh_mod.compute_vs_hold = lambda *a, **k: {}
+            sys.modules["vs_hold"] = vh_mod
+
+        # Ensure CHAINS is present for attach_estimated_apr's gecko lookup
+        if not getattr(va, "CHAINS", None):
+            va.CHAINS = {"base": {"gecko_network": "base", "protocols": {}}}
+
+        with patch("threading.Thread") as thread_cls:
+            thread_cls.return_value.start = lambda: None
+            # Re-import only if needed; prefer already-loaded app from other tests
+            if "app" not in sys.modules or not hasattr(sys.modules["app"], "attach_estimated_apr"):
+                import app as tracker
+            else:
+                tracker = sys.modules["app"]
+
+        positions = [{
+            "chain": "base",
+            "pool_address": "0xpool",
+            "in_range": True,
+            "pool_active_liquidity": 1_000_000,
+            "liquidity": 100_000,
+            "position_value_usd": 10_000.0,
+            "fee_tier": 500,  # live Aerodrome fee, NOT tickSpacing 50
+        }]
+        with patch.object(tracker, "get_pool_volume_24h_usd", return_value=1_000_000.0):
+            out = tracker.attach_estimated_apr(positions)
+
+        # daily pool fees = 1_000_000 * (500/1e6) = 500
+        # share = 0.1 → your daily = 50 → APR = 50/10000*365*100 = 182.5%
+        self.assertAlmostEqual(out[0]["estimated_fees_per_day_usd"], 50.0)
+        self.assertAlmostEqual(out[0]["estimated_apr_pct"], 182.5)
+
+        # Contrast: if tickSpacing (50) were wrongly used as fee_tier
+        wrong = [{
+            **positions[0],
+            "fee_tier": 50,
+            "estimated_apr_pct": None,
+            "estimated_fees_per_day_usd": None,
+        }]
+        with patch.object(tracker, "get_pool_volume_24h_usd", return_value=1_000_000.0):
+            bad = tracker.attach_estimated_apr(wrong)
+        self.assertAlmostEqual(bad[0]["estimated_fees_per_day_usd"], 5.0)
+        self.assertNotAlmostEqual(
+            out[0]["estimated_apr_pct"], bad[0]["estimated_apr_pct"]
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

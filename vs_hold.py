@@ -125,12 +125,16 @@ def holdings(w3, chain_key, sickle, block):
             except Exception:
                 pass
         if proto == "aerodrome":
-            for tid in va.AERODROME_KNOWN_TOKEN_IDS:
-                try:
-                    c.functions.ownerOf(tid).call(block_identifier=block)
-                    ids.add(tid)  # exists at this block (held by Sickle or its gauge)
-                except Exception:
-                    pass
+            # Same dynamic path as portfolio discovery: Alchemy candidates
+            # + Sickle-held OR gauge.stakedContains, evaluated at `block`
+            # so historical vs_hold windows pick up newly minted /
+            # gauge-staked Slipstream positions without a hardcoded list.
+            try:
+                ids |= set(va.discover_aerodrome_token_ids(
+                    w3, sickle, cfg["npm"], block_identifier=block
+                ))
+            except Exception:
+                pass
         for tid in sorted(ids):
             tokens |= _position_tokens(w3, proto, cfg, tid, block, sickle, out, rewards)
             found.append(f"{proto}#{tid}")

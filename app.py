@@ -4,12 +4,11 @@ Tracks vfat/Sickle-held Uniswap-V3-shaped positions for a wallet,
 across multiple chains and protocols (see vfat_adapter.CHAINS).
 
 Base: Uniswap V3 and PancakeSwap V3, both confirmed direct-hold (no
-gauge staking), discovered dynamically via Alchemy's indexed API.
-Optimism: Uniswap V3 only, using a known Sickle address + known
-tokenIds rather than discovery — no reliable discovery mechanism
-exists there (see vfat_adapter.py's OPTIMISM_* comments for why).
-Aerodrome Slipstream (gauge-staked, confirmed via a real harvestFor
-tx) is not yet built.
+gauge staking), discovered dynamically via Alchemy's indexed API;
+Aerodrome Slipstream via dynamic_aerodrome (Alchemy candidates +
+Sickle-held OR ICLGauge.stakedContains for this Sickle).
+Optimism: Uniswap V3 via ERC-721 Enumerable on a fixed Sickle.
+Mainnet: Uniswap V3 via a known tokenId list + owner check.
 """
 
 import os
@@ -416,15 +415,15 @@ def fetch_all_positions(wallet: str):
     protocols, since token IDs are only unique per-contract).
 
     Discovery is per-PROTOCOL, not per-chain — Base mixes 'dynamic'
-    protocols (Uniswap, Pancake: direct-hold, discovered via Alchemy)
-    with Aerodrome's 'known_exists_only' (ownership genuinely varies —
-    checked directly: one known position is held by the Sickle itself,
-    the other by an actual gauge — so no single expected owner to
-    verify against, just existence). Optimism/mainnet use
-    'known_owner_check' (a fixed known Sickle, no factory available).
+    protocols (Uniswap, Pancake: direct-hold, Alchemy + ownerOf ==
+    Sickle) with Aerodrome's 'dynamic_aerodrome' (Alchemy candidates,
+    then Sickle-held OR ICLGauge.stakedContains for this Sickle, so
+    newly minted / newly staked positions show up without a hardcoded
+    tokenId list). Optimism uses 'enumerate_owner'; mainnet uses
+    'known_owner_check' (fixed Sickle, no factory available).
 
-    Caveat: for 'known_*' protocols, the supplied wallet is NOT used to
-    find the position — there's no reliable discovery for these, so
+    Caveat: for 'known_owner_check' protocols, the supplied wallet is
+    NOT used to find the position — there's no reliable discovery, so
     they always report their hardcoded known tokenIds regardless of
     which wallet was queried. Only matters if this app is ever pointed
     at a wallet other than DEFAULT_WALLET, which isn't the current use
@@ -453,12 +452,14 @@ def fetch_all_positions(wallet: str):
                 if sickle_address is None:
                     continue
                 token_ids = va.discover_current_token_ids(w3, sickle_address, cfg["npm"])
+            elif discovery == "dynamic_aerodrome":
+                if sickle_address is None:
+                    continue
+                token_ids = va.discover_aerodrome_token_ids(w3, sickle_address, cfg["npm"])
             elif discovery == "enumerate_owner":
                 token_ids = va.discover_via_enumeration(w3, cfg["expected_owner"], cfg["npm"])
             elif discovery == "known_owner_check":
                 token_ids = va.check_known_token_ids(w3, cfg["expected_owner"], cfg["npm"], cfg["known_token_ids"])
-            elif discovery == "known_exists_only":
-                token_ids = va.check_known_token_ids_exists_only(w3, cfg["npm"], cfg["known_token_ids"])
             else:
                 raise ValueError(f"Unknown discovery mode: {discovery}")
 

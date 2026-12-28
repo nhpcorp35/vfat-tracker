@@ -87,7 +87,12 @@ for chain_key, chain_cfg in va.CHAINS.items():
             except Exception as e:
                 print(f"  MasterChef enum failed: {e}", flush=True)
             npm = w3.eth.contract(address=va.AERODROME_NPM, abi=ENUM_ABI)
-            for tid in va.AERODROME_KNOWN_TOKEN_IDS:
+            try:
+                aero_ids = va.discover_aerodrome_token_ids(w3, sickle, va.AERODROME_NPM)
+            except Exception as e:
+                aero_ids = []
+                print(f"  aerodrome discovery failed: {e}", flush=True)
+            for tid in aero_ids:
                 for tag, b in (("start", blk), ("now", "latest")):
                     try:
                         print(f"  aerodrome #{tid} owner at {tag}: {npm.functions.ownerOf(tid).call(block_identifier=b)}", flush=True)
