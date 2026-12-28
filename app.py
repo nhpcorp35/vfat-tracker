@@ -332,11 +332,14 @@ def get_w3(chain: str = "base"):
 # ── Cache ────────────────────────────────────────────────────────────────
 _cache = {}
 _stale_cache = {}
-CACHE_TTL = 120
+# Keep short so Coinbase spot refreshes (~15s) reach clients; on-chain
+# position discovery still runs only when this TTL expires (or bust=1).
+CACHE_TTL = 20
 
-# ── Token / pool market data (CoinGecko Pro onchain or public GeckoTerminal)
-# Routed via coingecko.py: COINGECKO_API_KEY → pro-api.coingecko.com/api/v3/onchain
-# with x-cg-pro-api-key; otherwise api.geckoterminal.com/api/v2 (keyless).
+# ── Token / pool market data
+# Spot USD: Coinbase public API first (majors), CoinGecko/GeckoTerminal
+# onchain as fallback for long-tail / Coinbase misses. Pool volume still
+# uses CoinGecko Pro (COINGECKO_API_KEY) or public GeckoTerminal.
 get_token_prices_usd = cg.get_token_prices_usd
 get_pool_volume_usd = cg.get_pool_volume_usd
 get_pool_volume_24h_usd = cg.get_pool_volume_24h_usd
@@ -657,8 +660,9 @@ def compute_and_cache_vs_hold():
             toks = set(r["start"]) | set(r["now"]) | set(r["in"]) | set(r["out"])
             meta = {t: va._token_meta(w3, t) for t in toks}
             dec = {t: meta[t][1] for t in toks}
-            allowed = vh.allowed_tokens(toks, r["position_tokens"], {t: meta[t][0] for t in toks})
-            px = get_token_prices_usd(list(allowed), _VS_HOLD_GECKO[chain_key])
+            sym_map = {t: meta[t][0] for t in toks}
+            allowed = vh.allowed_tokens(toks, r["position_tokens"], sym_map)
+            px = get_token_prices_usd(list(allowed), _VS_HOLD_GECKO[chain_key], symbols=sym_map)
             (vs, m1), (vn, m2), (vi, m3), (vo, m4) = (vh.value(r[k], px, dec, allowed) for k in ("start", "now", "in", "out"))
             missing = sorted({meta[t][0] for t in m1 + m2 + m3 + m4})
             if missing:
@@ -793,12 +797,18 @@ def enrich_with_usd(positions: list) -> list:
     for chain_key, chain_positions in positions_by_chain.items():
         gecko_network = va.CHAINS[chain_key]["gecko_network"]
         addresses = []
+        symbols = {}
         for p in chain_positions:
-            addresses.append(p["token0"]["address"])
-            addresses.append(p["token1"]["address"])
+            for side in ("token0", "token1"):
+                addr = p[side]["address"]
+                addresses.append(addr)
+                if p[side].get("symbol"):
+                    symbols[addr] = p[side]["symbol"]
             if p.get("reward_token_address"):
                 addresses.append(p["reward_token_address"])
-        prices.update(get_token_prices_usd(addresses, gecko_network))
+                if p.get("reward_token_symbol"):
+                    symbols[p["reward_token_address"]] = p["reward_token_symbol"]
+        prices.update(get_token_prices_usd(addresses, gecko_network, symbols=symbols))
 
     for p in positions:
         price0 = prices.get(p["token0"]["address"].lower())
