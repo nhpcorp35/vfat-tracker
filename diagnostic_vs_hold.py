@@ -86,18 +86,19 @@ for chain_key, chain_cfg in va.CHAINS.items():
                 print(f"  pancake MasterChefV3 staked now: {enum_owned(w3, va.PANCAKE_MASTERCHEF_V3, sickle, 'latest')}", flush=True)
             except Exception as e:
                 print(f"  MasterChef enum failed: {e}", flush=True)
-            npm = w3.eth.contract(address=va.AERODROME_NPM, abi=ENUM_ABI)
-            try:
-                aero_ids = va.discover_aerodrome_token_ids(w3, sickle, va.AERODROME_NPM)
-            except Exception as e:
-                aero_ids = []
-                print(f"  aerodrome discovery failed: {e}", flush=True)
-            for tid in aero_ids:
-                for tag, b in (("start", blk), ("now", "latest")):
-                    try:
-                        print(f"  aerodrome #{tid} owner at {tag}: {npm.functions.ownerOf(tid).call(block_identifier=b)}", flush=True)
-                    except Exception as e:
-                        print(f"  aerodrome #{tid} at {tag}: not minted/burned ({str(e)[:60]})", flush=True)
+            for label, npm_addr in (("aerodrome", va.AERODROME_NPM), ("aero", va.AERO_NPM)):
+                npm = w3.eth.contract(address=npm_addr, abi=ENUM_ABI)
+                try:
+                    found_ids = va.discover_aerodrome_token_ids(w3, sickle, npm_addr)
+                except Exception as e:
+                    found_ids = []
+                    print(f"  {label} discovery failed: {e}", flush=True)
+                for tid in found_ids:
+                    for tag, b in (("start", blk), ("now", "latest")):
+                        try:
+                            print(f"  {label} #{tid} owner at {tag}: {npm.functions.ownerOf(tid).call(block_identifier=b)}", flush=True)
+                        except Exception as e:
+                            print(f"  {label} #{tid} at {tag}: not minted/burned ({str(e)[:60]})", flush=True)
         for label, frm, to in (("wallet->sickle", WALLET, sickle), ("sickle->wallet", sickle, WALLET)):
             try:
                 ts = transfers(url, frm, to, blk)

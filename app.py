@@ -5,8 +5,9 @@ across multiple chains and protocols (see vfat_adapter.CHAINS).
 
 Base: Uniswap V3 and PancakeSwap V3, both confirmed direct-hold (no
 gauge staking), discovered dynamically via Alchemy's indexed API;
-Aerodrome Slipstream via dynamic_aerodrome (Alchemy candidates +
-Sickle-held OR ICLGauge.stakedContains for this Sickle).
+legacy Aerodrome Slipstream and post-merger Aero Slipstream via
+dynamic_aerodrome (Alchemy candidates + Sickle-held OR
+gauge.stakedContains for this Sickle).
 Optimism: Uniswap V3 via ERC-721 Enumerable on a fixed Sickle.
 Mainnet: Uniswap V3 via a known tokenId list + owner check.
 """
@@ -416,11 +417,11 @@ def fetch_all_positions(wallet: str):
 
     Discovery is per-PROTOCOL, not per-chain — Base mixes 'dynamic'
     protocols (Uniswap, Pancake: direct-hold, Alchemy + ownerOf ==
-    Sickle) with Aerodrome's 'dynamic_aerodrome' (Alchemy candidates,
-    then Sickle-held OR ICLGauge.stakedContains for this Sickle, so
-    newly minted / newly staked positions show up without a hardcoded
-    tokenId list). Optimism uses 'enumerate_owner'; mainnet uses
-    'known_owner_check' (fixed Sickle, no factory available).
+    Sickle) with Slipstream 'dynamic_aerodrome' for both legacy
+    Aerodrome and post-merger Aero (Alchemy candidates, then
+    Sickle-held OR gauge.stakedContains for this Sickle). Optimism
+    uses 'enumerate_owner'; mainnet uses 'known_owner_check' (fixed
+    Sickle, no factory available).
 
     Caveat: for 'known_owner_check' protocols, the supplied wallet is
     NOT used to find the position — there's no reliable discovery, so
@@ -464,13 +465,13 @@ def fetch_all_positions(wallet: str):
                 raise ValueError(f"Unknown discovery mode: {discovery}")
 
             for tid in token_ids:
-                # Aerodrome's fetch_fn needs the resolved Sickle address
+                # Slipstream fetch_fns need the resolved Sickle address
                 # to tell staked-vs-unstaked apart and query the right
                 # gauge for AERO rewards — every other protocol's
                 # fetch_fn ignores an extra kwarg it doesn't declare,
                 # so this stays a special case rather than a shared
                 # convention that would confuse the simpler protocols.
-                if protocol_key == "aerodrome":
+                if protocol_key in ("aerodrome", "aero"):
                     p = cfg["fetch_fn"](w3, tid, sickle_address=sickle_address)
                 else:
                     p = cfg["fetch_fn"](w3, tid)
@@ -927,7 +928,20 @@ def attach_estimated_apr(positions: list) -> list:
             p["estimated_fees_per_day_usd"] = None
             continue
 
+        # Staked Slipstream LPs earn gauge emissions, not swap fees —
+        # applying pool.fee() here would invent a fee APR the position
+        # is not currently collecting.
+        if p.get("is_staked") and p.get("protocol") in ("aerodrome", "aero"):
+            p["estimated_fees_per_day_usd"] = 0.0
+            p["estimated_apr_pct"] = 0.0
+            continue
+
         fee_fraction = p["fee_tier"] / 1_000_000
+        # Aero unstakedFee is the cut of unstaked LP fees withheld
+        # (pips). Live VVV/USDC pool: 50000 = 5% of the unstaked share.
+        unstaked_fee = p.get("unstaked_fee")
+        if unstaked_fee:
+            fee_fraction *= (1_000_000 - unstaked_fee) / 1_000_000
         daily_pool_fees_usd = volume_24h_usd * fee_fraction
         share = p["liquidity"] / p["pool_active_liquidity"]
         your_daily_fees_usd = daily_pool_fees_usd * share

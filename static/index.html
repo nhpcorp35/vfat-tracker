@@ -133,7 +133,9 @@ function fmtVsHoldSince(ts) {
   return months[d.getUTCMonth()] + ' ' + d.getUTCDate();
 }
 function feeTierLabel(feeRaw) {
-  return (feeRaw / 10000).toFixed(2) + '%';
+  const pct = feeRaw / 10000;
+  const digits = pct < 0.1 ? 4 : 2;
+  return pct.toFixed(digits).replace(/\.?0+$/, '') + '%';
 }
 
 function formatRangeWidthLabel(p) {

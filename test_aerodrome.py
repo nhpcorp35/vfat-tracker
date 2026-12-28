@@ -267,6 +267,7 @@ class AerodromeFeeTierAprTestCase(unittest.TestCase):
             2**96, 0, 0, 0, 0, True
         )
         pool.functions.fee.return_value.call.return_value = live_fee
+        pool.functions.unstakedFee.return_value.call.side_effect = Exception("no unstakedFee")
         pool.functions.liquidity.return_value.call.return_value = 10_000
         pool.functions.feeGrowthGlobal0X128.return_value.call.return_value = 0
         pool.functions.feeGrowthGlobal1X128.return_value.call.return_value = 0
@@ -348,6 +349,164 @@ class AerodromeFeeTierAprTestCase(unittest.TestCase):
         self.assertNotAlmostEqual(
             out[0]["estimated_apr_pct"], bad[0]["estimated_apr_pct"]
         )
+
+
+AERO_SICKLE = "0x7664c1834794255fd83a6b8f091cdcacfb4d390c"
+AERO_GAUGE = "0xb16dfcc911ec996273bf8aea481ae0ac202fbdea"
+AERO_NPM = "0x4857DB576eE0e45F10525eC59527BfD10beeC60b"
+
+
+class AeroSlipstreamTestCase(unittest.TestCase):
+    """Post-merger Aero contracts: different NPM, gauge earned() shape,
+    and no rewardToken() on the gauge."""
+
+    def test_protocol_config_registers_aero_alongside_legacy(self):
+        self.assertIn("aerodrome", va.PROTOCOLS)
+        self.assertIn("aero", va.PROTOCOLS)
+        self.assertEqual(va.PROTOCOLS["aero"]["npm"], va.AERO_NPM)
+        self.assertEqual(va.PROTOCOLS["aero"]["factory"], va.AERO_POOL_FACTORY)
+        self.assertEqual(va.PROTOCOLS["aero"]["discovery"], "dynamic_aerodrome")
+        self.assertNotEqual(va.AERO_NPM, va.AERODROME_NPM)
+
+    def test_discovers_gauge_staked_aero_nft(self):
+        npm = FakeContract(
+            va.AERO_NPM,
+            owners={10271677: AERO_GAUGE},
+            positions={10271677: _pos(liquidity=132729048583666)},
+        )
+        gauge = FakeContract(
+            AERO_GAUGE,
+            staked={(AERO_SICKLE, 10271677): True},
+        )
+        w3 = FakeW3(FakeProvider([[10271677]]), {va.AERO_NPM: npm, AERO_GAUGE: gauge})
+        ids = va.discover_aerodrome_token_ids(w3, AERO_SICKLE, va.AERO_NPM)
+        self.assertEqual(ids, [10271677])
+
+    def test_legacy_npm_does_not_claim_new_aero_nft_as_ours(self):
+        """ID 10271677 on the legacy NPM is an unrelated position; discovery
+        is per-NPM so querying legacy must not return it for this Sickle."""
+        npm = FakeContract(
+            va.AERODROME_NPM,
+            owners={10271677: "0x8d27bdf28b333b7b3e89f88d951ca2831bca8cda"},
+            positions={10271677: _pos(liquidity=0)},
+        )
+        w3 = FakeW3(FakeProvider([[10271677]]), {va.AERODROME_NPM: npm})
+        ids = va.discover_aerodrome_token_ids(w3, AERO_SICKLE, va.AERODROME_NPM)
+        self.assertEqual(ids, [])
+
+    def test_fetch_position_aero_uses_new_gauge_earned_and_fixed_aero_token(self):
+        live_fee = 646
+        pending_raw = 49920171797951369
+
+        npm = MagicMock()
+        npm.functions.positions.return_value.call.return_value = _pos(
+            liquidity=132729048583666, tick_spacing=50
+        )
+        npm.functions.ownerOf.return_value.call.return_value = AERO_GAUGE
+
+        factory = MagicMock()
+        factory.functions.getPool.return_value.call.return_value = (
+            "0xc5de7f0514e7531dea5d71a30597c4cf131f533a"
+        )
+
+        pool = MagicMock()
+        pool.functions.slot0.return_value.call.return_value = (2**96, 240352, 0, 0, 0, True)
+        pool.functions.fee.return_value.call.return_value = live_fee
+        pool.functions.unstakedFee.return_value.call.return_value = 50_000
+        pool.functions.liquidity.return_value.call.return_value = 10**18
+        pool.functions.feeGrowthGlobal0X128.return_value.call.return_value = 0
+        pool.functions.feeGrowthGlobal1X128.return_value.call.return_value = 0
+        pool.functions.ticks.return_value.call.return_value = (0, 0, 0, 0, 0, 0, 0, 0, 0, True)
+
+        gauge = MagicMock()
+        gauge.functions.earned.return_value.call.return_value = pending_raw
+        # New gauge has no rewardToken(); calling it must not be required.
+        gauge.functions.rewardToken.side_effect = AssertionError("rewardToken must not be called")
+
+        def contract_side_effect(address, abi=None):
+            if address == va.AERO_NPM:
+                return npm
+            if address == va.AERO_POOL_FACTORY:
+                return factory
+            if address == AERO_GAUGE:
+                return gauge
+            return pool
+
+        w3 = MagicMock()
+        w3.eth.contract.side_effect = contract_side_effect
+
+        with patch.object(va, "_token_meta", side_effect=lambda w3, addr: (
+            ("AERO", 18) if addr == va.AERO_TOKEN else ("T", 18)
+        )):
+            result = va.fetch_position_aero(w3, 10271677, sickle_address=AERO_SICKLE)
+
+        self.assertEqual(result["fee_tier"], live_fee)
+        self.assertNotEqual(result["fee_tier"], 50)
+        self.assertEqual(result["unstaked_fee"], 50_000)
+        self.assertTrue(result["is_staked"])
+        self.assertEqual(result["reward_token_address"], va.AERO_TOKEN)
+        self.assertEqual(result["reward_token_symbol"], "AERO")
+        self.assertAlmostEqual(result["pending_reward"], pending_raw / 10**18)
+        gauge.functions.earned.assert_called_with(AERO_SICKLE, [10271677])
+
+    def test_staked_aero_estimated_apr_is_zero_fee_apr(self):
+        os.environ.setdefault("PASSWORD", "test-password-secret")
+        if "vs_hold" not in sys.modules:
+            vh_mod = types.ModuleType("vs_hold")
+            vh_mod.compute_vs_hold = lambda *a, **k: {}
+            sys.modules["vs_hold"] = vh_mod
+        if not getattr(va, "CHAINS", None):
+            va.CHAINS = {"base": {"gecko_network": "base", "protocols": {}}}
+        with patch("threading.Thread") as thread_cls:
+            thread_cls.return_value.start = lambda: None
+            if "app" not in sys.modules or not hasattr(sys.modules["app"], "attach_estimated_apr"):
+                import app as tracker
+            else:
+                tracker = sys.modules["app"]
+
+        positions = [{
+            "chain": "base",
+            "protocol": "aero",
+            "pool_address": "0xpool",
+            "in_range": True,
+            "is_staked": True,
+            "pool_active_liquidity": 1_000_000,
+            "liquidity": 100_000,
+            "position_value_usd": 10_000.0,
+            "fee_tier": 646,
+        }]
+        with patch.object(tracker, "get_pool_volume_24h_usd", return_value=1_000_000.0):
+            out = tracker.attach_estimated_apr(positions)
+        self.assertEqual(out[0]["estimated_apr_pct"], 0.0)
+        self.assertEqual(out[0]["estimated_fees_per_day_usd"], 0.0)
+
+    def test_unstaked_aero_apr_applies_unstaked_fee_cut(self):
+        os.environ.setdefault("PASSWORD", "test-password-secret")
+        if "app" not in sys.modules or not hasattr(sys.modules["app"], "attach_estimated_apr"):
+            with patch("threading.Thread") as thread_cls:
+                thread_cls.return_value.start = lambda: None
+                import app as tracker
+        else:
+            tracker = sys.modules["app"]
+
+        positions = [{
+            "chain": "base",
+            "protocol": "aero",
+            "pool_address": "0xpool",
+            "in_range": True,
+            "is_staked": False,
+            "pool_active_liquidity": 1_000_000,
+            "liquidity": 100_000,
+            "position_value_usd": 10_000.0,
+            "fee_tier": 1000,          # 0.10%
+            "unstaked_fee": 50_000,    # 5% of unstaked LP fees withheld
+        }]
+        with patch.object(tracker, "get_pool_volume_24h_usd", return_value=1_000_000.0):
+            out = tracker.attach_estimated_apr(positions)
+        # fee_fraction = 0.001 * 0.95 = 0.00095
+        # daily pool fees = 950; share 0.1 → 95; APR = 95/10000*365*100 = 346.75
+        self.assertAlmostEqual(out[0]["estimated_fees_per_day_usd"], 95.0)
+        self.assertAlmostEqual(out[0]["estimated_apr_pct"], 346.75)
 
 
 if __name__ == "__main__":
