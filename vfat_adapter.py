@@ -23,9 +23,12 @@ Fee math: live uncollected fees require feeGrowthGlobal (pool-level)
 and feeGrowthOutside (per-tick) in addition to the position's own
 feeGrowthInsideLast/tokensOwed — the position struct alone only has
 fees as of the last on-chain touch (deposit/withdraw/collect), not
-real-time. This mirrors the exact overhaul described in the user's own
-lptracker.info project notes (subgraph-based -> direct on-chain RPC,
-validated against vfat.io's own displayed values).
+real-time. feeGrowth* are uint256 Q128 fixed-point values; arithmetic
+wraps at 2**256 (Solidity uint256), never at Q128 — wrapping at Q128
+under-reports fees once an accumulator exceeds 2**128. This mirrors
+the overhaul described in the user's own lptracker.info project notes
+(subgraph-based -> direct on-chain RPC, validated against simulated
+NPM collect() and vfat.io).
 """
 
 from web3 import Web3
@@ -214,6 +217,12 @@ LEAF_VOTER_ABI = [
 # PANCAKE_POOL_ABI both exist.
 
 Q128 = 2 ** 128
+# Uniswap V3 stores feeGrowth* as uint256 Q128 fixed-point values.
+# Those accumulators routinely exceed 2**128; Solidity subtraction wraps
+# at 2**256, NOT at Q128. Using % Q128 truncates the high bits and
+# under-reports live uncollected fees (seen on Base USDC/VVV #7068788
+# where token1 feeGrowth was already > Q128).
+U256 = 2 ** 256
 
 SICKLE_FACTORY_ABI = [
     {
@@ -710,23 +719,36 @@ def _live_fee_growth_inside(current_tick, tick_lower, tick_upper,
     than Uniswap/Pancake's 8 (stakedLiquidityNet and
     rewardGrowthOutsideX128 inserted at specific positions, not
     appended), so positional tuple-unpacking here would silently grab
-    the wrong fields for that protocol instead of erroring."""
+    the wrong fields for that protocol instead of erroring.
+
+    All subtractions wrap at 2**256 (Solidity uint256), never at Q128."""
 
     if current_tick >= tick_lower:
         below0, below1 = lower_outside0, lower_outside1
     else:
-        below0 = (fee_growth_global0 - lower_outside0) % Q128
-        below1 = (fee_growth_global1 - lower_outside1) % Q128
+        below0 = (fee_growth_global0 - lower_outside0) % U256
+        below1 = (fee_growth_global1 - lower_outside1) % U256
 
     if current_tick < tick_upper:
         above0, above1 = upper_outside0, upper_outside1
     else:
-        above0 = (fee_growth_global0 - upper_outside0) % Q128
-        above1 = (fee_growth_global1 - upper_outside1) % Q128
+        above0 = (fee_growth_global0 - upper_outside0) % U256
+        above1 = (fee_growth_global1 - upper_outside1) % U256
 
-    inside0 = (fee_growth_global0 - below0 - above0) % Q128
-    inside1 = (fee_growth_global1 - below1 - above1) % Q128
+    inside0 = (fee_growth_global0 - below0 - above0) % U256
+    inside1 = (fee_growth_global1 - below1 - above1) % U256
     return inside0, inside1
+
+
+def _live_tokens_owed(tokens_owed, liquidity, fee_growth_inside, fee_growth_inside_last):
+    """tokensOwed as of last touch + fees accrued since, matching
+    NonfungiblePositionManager's collect() / _updatePosition math.
+
+    FullMath.mulDiv(feeGrowthInside - feeGrowthInsideLast, liquidity, Q128)
+    with uint256 wrap on the growth delta — NOT mod Q128. Growth deltas
+    can exceed Q128 when feeGrowth accumulators are already multi-Q128."""
+    delta = (fee_growth_inside - fee_growth_inside_last) % U256
+    return tokens_owed + (liquidity * delta) // Q128
 
 
 def fetch_position(w3, token_id: int, npm_address: str = UNISWAP_V3_NPM, factory_address: str = UNISWAP_V3_FACTORY,
@@ -769,8 +791,12 @@ def fetch_position(w3, token_id: int, npm_address: str = UNISWAP_V3_NPM, factory
 
     # Live uncollected = tokensOwed (as of last touch) + liquidity *
     # growth in feeGrowthInside SINCE that last touch.
-    live_owed0 = tokens_owed0 + liquidity * ((fee_growth_inside0 - fee_growth_inside0_last) % Q128) // Q128
-    live_owed1 = tokens_owed1 + liquidity * ((fee_growth_inside1 - fee_growth_inside1_last) % Q128) // Q128
+    live_owed0 = _live_tokens_owed(
+        tokens_owed0, liquidity, fee_growth_inside0, fee_growth_inside0_last
+    )
+    live_owed1 = _live_tokens_owed(
+        tokens_owed1, liquidity, fee_growth_inside1, fee_growth_inside1_last
+    )
 
     sqrt_lower = _tick_to_sqrt_price(tick_lower)
     sqrt_upper = _tick_to_sqrt_price(tick_upper)
@@ -998,8 +1024,12 @@ def fetch_position_aerodrome(w3, token_id: int, sickle_address: str = None,
         lower_outside0, lower_outside1, upper_outside0, upper_outside1,
     )
 
-    live_owed0 = tokens_owed0 + liquidity * ((fee_growth_inside0 - fee_growth_inside0_last) % Q128) // Q128
-    live_owed1 = tokens_owed1 + liquidity * ((fee_growth_inside1 - fee_growth_inside1_last) % Q128) // Q128
+    live_owed0 = _live_tokens_owed(
+        tokens_owed0, liquidity, fee_growth_inside0, fee_growth_inside0_last
+    )
+    live_owed1 = _live_tokens_owed(
+        tokens_owed1, liquidity, fee_growth_inside1, fee_growth_inside1_last
+    )
 
     sqrt_lower = _tick_to_sqrt_price(tick_lower)
     sqrt_upper = _tick_to_sqrt_price(tick_upper)
